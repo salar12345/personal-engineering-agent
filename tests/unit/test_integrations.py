@@ -18,7 +18,7 @@ from engineering_agent.application.knowledge import (
     visible_to_workspace,
 )
 from engineering_agent.application.patches import apply_unified_diff
-from engineering_agent.core.errors import PermissionDenied, PolicyError, RateLimited
+from engineering_agent.core.errors import OtpRequired, PermissionDenied, PolicyError, RateLimited
 from engineering_agent.core.redaction import REDACTED
 from engineering_agent.domain.enums import MetricKind, Permission, Role
 from engineering_agent.domain.git import ChangedFile, ChangeRequest
@@ -26,13 +26,16 @@ from engineering_agent.domain.llm import Message, ToolSpec
 from engineering_agent.integrations.git.budget import estimate_tokens, select_patches
 from engineering_agent.integrations.git.github import GitHubClient
 from engineering_agent.integrations.git.gitlab import GitLabClient
+from engineering_agent.integrations.git.gitlab_login import gitlab_sign_in
 from engineering_agent.integrations.grafana.client import GrafanaClient
 from engineering_agent.integrations.graylog.client import GraylogClient
 from engineering_agent.integrations.jira.client import JiraClient
+from engineering_agent.integrations.mcp.client import McpClient
 from engineering_agent.integrations.sentry.client import SentryClient
 from engineering_agent.llm.catalog import GROK_4_7, OPENAI_COMPATIBLE
 from engineering_agent.llm.openai_chat import OpenAIChatAdapter
 from engineering_agent.llm.xai_responses import XAIResponsesAdapter
+from engineering_agent.tools.brain import brain_tools
 from engineering_agent.tools.git_tools import git_tools
 from engineering_agent.tools.port import WorkspaceContext
 from engineering_agent.tools.registry import select_tools
@@ -232,6 +235,55 @@ def test_github_allowlist_blocks_http_and_reads_fixtures() -> None:
     assert change.files[0].path == "app.py"
 
 
+def test_brain_lists_and_calls_a_knowledge_tool() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["authorization"] == "Bearer brain-token"
+        body = json.loads(request.content.decode())
+        if body["method"] == "initialize":
+            return httpx.Response(
+                200, json={"jsonrpc": "2.0", "id": body["id"], "result": {"protocolVersion": "2024-11-05"}}
+            )
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        if body["method"] == "tools/list":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "list_services",
+                                "description": "List reviewed services.",
+                                "inputSchema": {"type": "object", "properties": {}},
+                            }
+                        ]
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": {"content": [{"type": "text", "text": "token brain-token"}]},
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), base_url="https://brain.example")
+    brain = McpClient(base_url="https://brain.example/mcp", token="brain-token", client=client)
+    tools = brain_tools(brain)
+    assert tools[0].name == "brain_list_services"
+    selected = select_tools(Role.engineer, tools, writes_enabled=False)
+    assert [tool.name for tool in selected] == ["brain_list_services"]
+    answer = tools[0].execute(
+        WorkspaceContext(workspace_id=uuid4(), data_dir=".", binding={}), {}
+    )
+    assert "brain-token" not in answer
+    assert REDACTED in answer
+
+
 def test_gitlab_uses_private_token_header() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.headers["private-token"] == "gitlab-token"
@@ -253,6 +305,72 @@ def test_gitlab_uses_private_token_header() -> None:
     change = gitlab.get_change_request("acme/payments", "9")
     assert change.files[0].path == "app.py"
     assert not hasattr(gitlab, "merge")
+
+
+def test_gitlab_sign_in_stops_for_the_phone_code() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, text='<input name="authenticity_token" value="csrf">')
+        return httpx.Response(
+            200,
+            text='<input name="authenticity_token" value="csrf2"><input name="user[otp_attempt]">',
+        )
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="https://gitlab.example"
+    )
+    with pytest.raises(OtpRequired):
+        gitlab_sign_in(
+            base_url="https://gitlab.example",
+            username="analyst",
+            password="secret",
+            otp=None,
+            client=client,
+        )
+
+
+def test_gitlab_sign_in_keeps_the_session_after_the_phone_code() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/users/sign_in" and request.method == "GET":
+            return httpx.Response(200, text='<input name="authenticity_token" value="csrf">')
+        if request.url.path == "/users/sign_in":
+            if b"otp_attempt" not in request.content:
+                return httpx.Response(
+                    200,
+                    text='<input name="authenticity_token" value="csrf2"><input name="user[otp_attempt]">',
+                )
+            return httpx.Response(
+                302,
+                headers={"location": "/", "set-cookie": "_gitlab_session=abc; Path=/; HttpOnly"},
+            )
+        if request.url.path == "/api/v4/user":
+            assert "abc" in request.headers.get("cookie", "")
+            return httpx.Response(200, json={"id": 1})
+        if request.url.path == "/api/v4/projects":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "path_with_namespace": "group/app",
+                        "http_url_to_repo": "https://gitlab.example/group/app.git",
+                    }
+                ],
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="https://gitlab.example"
+    )
+    signed_in = gitlab_sign_in(
+        base_url="https://gitlab.example",
+        username="analyst",
+        password="secret",
+        otp="123456",
+        client=client,
+    )
+    assert signed_in.scheme == "cookie"
+    assert "_gitlab_session=abc" in signed_in.credential
+    assert signed_in.projects == (("group/app", "https://gitlab.example/group/app.git"),)
 
 
 def test_grafana_session_login_sends_the_cookie() -> None:

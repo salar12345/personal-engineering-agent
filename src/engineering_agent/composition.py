@@ -14,6 +14,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from engineering_agent.api.app import Runtime, create_app
+from engineering_agent.application.browser_chat import BrowserChat
 from engineering_agent.application.chat import ChatSession, chat_prompt
 from engineering_agent.application.commands import CommandRunner
 from engineering_agent.application.knowledge import HashEmbedder
@@ -26,11 +27,16 @@ from engineering_agent.application.services import (
 from engineering_agent.core.config import Settings, load_settings
 from engineering_agent.core.errors import (
     IntegrationAuthError,
+    IntegrationError,
     InvalidRequest,
     NotFound,
     SecretNotFound,
 )
-from engineering_agent.core.files import load_or_create_api_token, load_or_create_master_key
+from engineering_agent.core.files import (
+    load_or_create_api_token,
+    load_or_create_master_key,
+    read_active_workspace,
+)
 from engineering_agent.core.logging import configure_logging
 from engineering_agent.domain.enums import (
     ApprovalStatus,
@@ -48,10 +54,12 @@ from engineering_agent.domain.profiles import PROFILES
 from engineering_agent.domain.records import TaskRecord, WorkspaceView
 from engineering_agent.integrations.git.github import GitHubClient
 from engineering_agent.integrations.git.gitlab import GitLabClient
+from engineering_agent.integrations.git.gitlab_login import gitlab_sign_in
 from engineering_agent.integrations.git.port import GitHosting
 from engineering_agent.integrations.grafana.client import GrafanaClient
 from engineering_agent.integrations.graylog.client import GraylogClient
 from engineering_agent.integrations.jira.client import JiraClient
+from engineering_agent.integrations.mcp.client import McpClient
 from engineering_agent.integrations.sentry.client import SentryClient
 from engineering_agent.llm.catalog import CATALOG
 from engineering_agent.llm.openai_chat import OpenAIChatAdapter
@@ -62,6 +70,7 @@ from engineering_agent.persistence.orm import ProviderRow, UserRow
 from engineering_agent.persistence.repositories.tasks import SqlTaskStore
 from engineering_agent.persistence.session import make_engine, make_session_factory, unit_of_work
 from engineering_agent.secrets.cipher import Cipher
+from engineering_agent.tools.brain import brain_tools
 from engineering_agent.tools.fixtures import fixture_tools
 from engineering_agent.tools.git_tools import git_tools
 from engineering_agent.tools.jira_tools import jira_tools
@@ -81,7 +90,7 @@ def optional_integration(
     """Skip one saved login that the vendor rejects so the chat can still start."""
     try:
         return factory(), None
-    except IntegrationAuthError:
+    except (IntegrationAuthError, IntegrationError):
         return None, (
             f"{label} rejected the saved login. Those tools are off until you connect again."
         )
@@ -197,14 +206,20 @@ def build_context(settings: Settings | None = None) -> AppContext:
 def build_api(settings: Settings | None = None) -> FastAPI:
     try:
         context = build_context(settings)
-        token = context.token
-        resolved = context.settings
     except Exception:
         resolved = settings or load_settings()
         token = "missing"
         if resolved.paths.api_token.exists():
             token = resolved.paths.api_token.read_text(encoding="utf-8").strip() or token
-    return create_app(Runtime(settings=resolved, token=token))
+        return create_app(Runtime(settings=resolved, token=token))
+    return create_app(
+        Runtime(
+            settings=context.settings,
+            token=context.token,
+            chat=_browser_chat(context),
+            finish_git=lambda otp: _finish_git(context, otp),
+        )
+    )
 
 
 def command_runner() -> CommandRunner:
@@ -435,6 +450,8 @@ def build_chat(
     workspace: WorkspaceView,
     role: Role,
     approver: Callable[[str, dict[str, object]], bool],
+    *,
+    defer_writes: bool = False,
 ) -> tuple[ChatSession, list[str]]:
     model = assigned_model(context, workspace.id, role)
     profile = PROFILES[role]
@@ -452,8 +469,30 @@ def build_chat(
         role_ceiling=profile.permission_ceiling,
         workspace_ceiling=workspace.permission_ceiling,
         approver=approver,
+        defer_writes=defer_writes,
     )
     return session, notices
+
+
+def _browser_chat(context: AppContext) -> BrowserChat:
+    def open_session(role_name: str) -> tuple[ChatSession, list[str]]:
+        try:
+            role = Role(role_name)
+        except ValueError as exc:
+            raise InvalidRequest("unknown role") from exc
+        raw = read_active_workspace(context.settings.paths.active_workspace_file)
+        if raw is None:
+            raise NotFound("no active workspace")
+        workspace = context.workspaces.require_active(UUID(raw))
+        return build_chat(
+            context,
+            workspace,
+            role,
+            lambda _name, _arguments: False,
+            defer_writes=True,
+        )
+
+    return BrowserChat(open_session)
 
 
 def _runner(context: AppContext, workspace: WorkspaceView, task: TaskRecord) -> Runner:
@@ -476,6 +515,8 @@ def _tools_for(
     writes = permission_allows(workspace.permission_ceiling, Permission.write)
     available = fixture_tools()
     hosting = _git_host(context, workspace.id, binding)
+    if hosting is None and _gitlab_waiting(context, workspace.id):
+        notices.append("GitLab is waiting for the code from your phone.")
     if hosting is not None:
         available.extend(git_tools(hosting))
         available.extend(
@@ -491,6 +532,11 @@ def _tools_for(
     notices.extend(service_notices)
     if metrics is not None or logs is not None or errors is not None:
         available.extend(observability_tools(metrics, logs, errors))
+    brain, notice = optional_integration("Sheypoor Brain", lambda: _brain_tools(context, workspace.id))
+    if notice:
+        notices.append(notice)
+    if brain:
+        available.extend(brain)
     tracker, notice = optional_integration("Jira", lambda: _jira_client(context, workspace.id))
     if notice:
         notices.append(notice)
@@ -638,28 +684,210 @@ def _optional_secret(context: AppContext, workspace_id: UUID, purpose: str) -> s
         return None
 
 
-def _git_host(
-    context: AppContext, workspace_id: UUID, binding: dict[str, str]
-) -> GitHosting | None:
-    name = binding.get("git_integration")
-    if not name:
-        return None
+def connect_brain(
+    context: AppContext,
+    workspace_id: UUID,
+    *,
+    base_url: str,
+    name: str,
+    token: str,
+) -> int:
+    tools = McpClient(base_url=base_url, token=token).list_tools()
+    context.secrets.set_secret(workspace_id, SecretPurpose.brain.value, token)
+    with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO integrations (id, workspace_id, kind, name, base_url, status, settings)
+                VALUES (:id, :workspace_id, 'mcp', :name, :base_url, 'active', CAST(:settings AS jsonb))
+                ON CONFLICT (workspace_id, kind, name)
+                DO UPDATE SET base_url = EXCLUDED.base_url, status = 'active', settings = EXCLUDED.settings
+                """
+            ),
+            {
+                "id": uuid4(),
+                "workspace_id": workspace_id,
+                "name": name,
+                "base_url": base_url.rstrip("/"),
+                "settings": json.dumps({"auth": "bearer"}),
+            },
+        )
+    return len(tools)
+
+
+def _brain_tools(context: AppContext, workspace_id: UUID) -> list[Tool]:
     with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
         row = (
             session.execute(
                 text(
                     """
-                    SELECT id, kind, base_url FROM integrations
-                    WHERE workspace_id = :workspace_id AND name = :name AND status = 'active'
+                    SELECT base_url FROM integrations
+                    WHERE workspace_id = :workspace_id AND kind = 'mcp' AND status = 'active'
+                    ORDER BY name
+                    LIMIT 1
                     """
                 ),
-                {"workspace_id": workspace_id, "name": name},
+                {"workspace_id": workspace_id},
             )
             .mappings()
             .first()
         )
+    if row is None:
+        return []
+    token = _optional_secret(context, workspace_id, SecretPurpose.brain.value)
+    if token is None:
+        return []
+    return brain_tools(McpClient(base_url=str(row["base_url"]), token=token))
+
+
+def stage_gitlab(
+    context: AppContext,
+    workspace_id: UUID,
+    *,
+    base_url: str,
+    username: str,
+    password: str,
+) -> None:
+    context.secrets.set_secret(workspace_id, SecretPurpose.gitlab.value, password)
+    _save_gitlab_row(
+        context,
+        workspace_id,
+        base_url=base_url,
+        settings={"username": username, "auth": "password"},
+    )
+
+
+def finish_gitlab(context: AppContext, workspace_id: UUID, otp: str) -> int:
+    code = otp.strip()
+    if not code:
+        raise InvalidRequest("the phone code is empty")
+    row = _gitlab_row(context, workspace_id)
+    if row is None:
+        raise NotFound("GitLab is not waiting for a code")
+    settings = _settings(row["settings"])
+    if settings.get("auth") != "password":
+        raise InvalidRequest("GitLab is already connected")
+    password = _optional_secret(context, workspace_id, SecretPurpose.gitlab.value)
+    username = str(settings.get("username") or "")
+    if password is None or not username:
+        raise NotFound("GitLab password is not stored")
+    signed_in = gitlab_sign_in(
+        base_url=str(row["base_url"]),
+        username=username,
+        password=password,
+        otp=code,
+    )
+    context.secrets.set_secret(workspace_id, SecretPurpose.gitlab.value, signed_in.credential)
+    _save_gitlab_row(
+        context,
+        workspace_id,
+        base_url=str(row["base_url"]),
+        settings={"username": username, "auth": signed_in.scheme},
+    )
+    for path, clone_url in signed_in.projects:
+        allow_repository(
+            context,
+            workspace_id,
+            kind=IntegrationKind.gitlab.value,
+            name="gitlab",
+            base_url=str(row["base_url"]),
+            external_id=path,
+            clone_url=clone_url or None,
+        )
+    return len(signed_in.projects)
+
+
+def _finish_git(context: AppContext, otp: str) -> dict[str, object]:
+    raw = read_active_workspace(context.settings.paths.active_workspace_file)
+    if raw is None:
+        raise NotFound("no active workspace")
+    count = finish_gitlab(context, UUID(raw), otp)
+    return {"repos": count}
+
+
+def _save_gitlab_row(
+    context: AppContext,
+    workspace_id: UUID,
+    *,
+    base_url: str,
+    settings: dict[str, object],
+) -> None:
+    with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO integrations (id, workspace_id, kind, name, base_url, status, settings)
+                VALUES (:id, :workspace_id, 'gitlab', 'gitlab', :base_url, 'active', CAST(:settings AS jsonb))
+                ON CONFLICT (workspace_id, kind, name)
+                DO UPDATE SET base_url = EXCLUDED.base_url, status = 'active', settings = EXCLUDED.settings
+                """
+            ),
+            {
+                "id": uuid4(),
+                "workspace_id": workspace_id,
+                "base_url": base_url.rstrip("/"),
+                "settings": json.dumps(settings),
+            },
+        )
+
+
+def _gitlab_row(context: AppContext, workspace_id: UUID) -> dict[str, object] | None:
+    with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
+        row = (
+            session.execute(
+                text(
+                    """
+                    SELECT base_url, settings FROM integrations
+                    WHERE workspace_id = :workspace_id AND kind = 'gitlab' AND name = 'gitlab'
+                      AND status = 'active'
+                    """
+                ),
+                {"workspace_id": workspace_id},
+            )
+            .mappings()
+            .first()
+        )
+    if row is None:
+        return None
+    return {"base_url": row["base_url"], "settings": row["settings"]}
+
+
+def _gitlab_waiting(context: AppContext, workspace_id: UUID) -> bool:
+    row = _gitlab_row(context, workspace_id)
+    if row is None:
+        return False
+    return _settings(row["settings"]).get("auth") == "password"
+
+
+def _git_host(
+    context: AppContext, workspace_id: UUID, binding: dict[str, str]
+) -> GitHosting | None:
+    name = binding.get("git_integration")
+    with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
+        if name:
+            statement = text(
+                """
+                SELECT id, kind, name, base_url, settings FROM integrations
+                WHERE workspace_id = :workspace_id AND name = :name AND status = 'active'
+                """
+            )
+            parameters: dict[str, object] = {"workspace_id": workspace_id, "name": name}
+        else:
+            statement = text(
+                """
+                SELECT id, kind, name, base_url, settings FROM integrations
+                WHERE workspace_id = :workspace_id AND status = 'active'
+                  AND kind IN ('github', 'gitlab')
+                ORDER BY CASE kind WHEN 'gitlab' THEN 0 ELSE 1 END
+                LIMIT 1
+                """
+            )
+            parameters = {"workspace_id": workspace_id}
+        row = session.execute(statement, parameters).mappings().first()
         if row is None:
-            raise NotFound(f"integration {name} is not configured")
+            if name:
+                raise NotFound(f"integration {name} is not configured")
+            return None
         allowed = session.execute(
             text(
                 """
@@ -670,14 +898,26 @@ def _git_host(
             {"workspace_id": workspace_id, "integration_id": row["id"]},
         ).scalars()
         allowlist = frozenset(str(item) for item in allowed)
+    settings = _settings(row["settings"])
+    if settings.get("auth") == "password":
+        return None
     token = _optional_secret(context, workspace_id, str(row["kind"]))
     if token is None:
-        raise NotFound(f"no {row['kind']} secret in this workspace")
+        if name:
+            raise NotFound(f"no {row['kind']} secret in this workspace")
+        return None
     if row["kind"] == IntegrationKind.github.value:
         return GitHubClient(token=token, allowlist=allowlist, base_url=str(row["base_url"]))
     if row["kind"] == IntegrationKind.gitlab.value:
-        return GitLabClient(token=token, allowlist=allowlist, base_url=str(row["base_url"]))
-    raise InvalidRequest(f"{name} is not a git integration")
+        return GitLabClient(
+            token=token,
+            allowlist=allowlist,
+            base_url=str(row["base_url"]),
+            auth=str(settings.get("auth") or "private-token"),
+        )
+    if name:
+        raise InvalidRequest(f"{name} is not a git integration")
+    return None
 
 
 def _observability(

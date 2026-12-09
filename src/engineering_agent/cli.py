@@ -13,18 +13,21 @@ from engineering_agent.composition import (
     assign_model,
     build_chat,
     build_context,
+    connect_brain,
     connect_grafana,
     connect_graylog,
     connect_jira,
     decide_task,
+    finish_gitlab,
     list_repositories,
     ping_model,
     resume_task,
+    stage_gitlab,
     start_review,
     start_task,
     worker_once,
 )
-from engineering_agent.core.errors import IntegrationAuthError
+from engineering_agent.core.errors import IntegrationAuthError, OtpRequired
 from engineering_agent.core.files import read_active_workspace, write_active_workspace
 from engineering_agent.domain.enums import (
     Permission,
@@ -219,6 +222,31 @@ def approval_decide(approval_id: UUID, decision: str) -> None:
     _echo_task(context, task)
 
 
+@git_app.command("connect")
+def git_connect(base_url: str, username: str) -> None:
+    """Save a GitLab password, then ask for the code from your phone."""
+    if sys.stdin.isatty():
+        import getpass
+
+        password = getpass.getpass("GitLab password: ")
+    else:
+        password = sys.stdin.read().strip()
+    if not password:
+        raise typer.BadParameter("gitlab password is empty")
+    context = _context()
+    workspace_id = _active(context)
+    stage_gitlab(context, workspace_id, base_url=base_url, username=username, password=password)
+    typer.echo("Password saved. Type the code from your phone.")
+    with open("/dev/tty", encoding="utf-8") as tty:
+        code = tty.readline().strip()
+    try:
+        count = finish_gitlab(context, workspace_id, code)
+    except (IntegrationAuthError, OtpRequired):
+        typer.echo("GitLab rejected that code. The password is still saved.")
+        raise typer.Exit(code=1) from None
+    typer.echo(f"gitlab {username} repos={count}")
+
+
 @git_app.command("allow")
 def git_allow(kind: str, name: str, base_url: str, external_id: str, clone_url: str = "") -> None:
     context = _context()
@@ -328,6 +356,25 @@ def worker() -> None:
     typer.echo(f"jobs={ran}")
 
 
+@knowledge_app.command("connect")
+def knowledge_connect(base_url: str, name: str = "sheypoor-brain") -> None:
+    """Read an MCP bearer token from stdin and store it after the server lists its tools."""
+    token = sys.stdin.read().strip()
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    if not token:
+        raise typer.BadParameter("knowledge token stdin is empty")
+    context = _context()
+    try:
+        count = connect_brain(
+            context, _active(context), base_url=base_url, name=name, token=token
+        )
+    except IntegrationAuthError:
+        typer.echo("The knowledge server rejected that token. Nothing was stored.")
+        raise typer.Exit(code=1) from None
+    typer.echo(f"{name} tools={count}")
+
+
 @knowledge_app.command("ingest")
 def knowledge_ingest(path: str, personal: bool = False) -> None:
     context = _context()
@@ -353,11 +400,10 @@ def serve() -> None:
     from engineering_agent.composition import build_api
 
     context_settings = _context().settings
-    uvicorn.run(
-        build_api(context_settings),
-        host=context_settings.bind_host,
-        port=context_settings.bind_port,
-    )
+    host = context_settings.bind_host
+    port = context_settings.bind_port
+    typer.echo(f"chat at http://{host}:{port}/")
+    uvicorn.run(build_api(context_settings), host=host, port=port)
 
 
 def main() -> None:

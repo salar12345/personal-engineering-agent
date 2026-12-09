@@ -3,17 +3,44 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
 from engineering_agent.core.errors import PermissionDenied
 from engineering_agent.core.redaction import redact_text
 from engineering_agent.domain.enums import Permission
-from engineering_agent.domain.llm import Message, ModelRef
+from engineering_agent.domain.llm import LLMResult, Message, ModelRef, ToolCall
 from engineering_agent.domain.policy import require_permission
 from engineering_agent.llm.port import LLMPort
 from engineering_agent.tools.port import Tool, WorkspaceContext
 
 Approver = Callable[[str, dict[str, object]], bool]
+TOOL_ROUNDS = 10
+_ANSWER_NOW = (
+    "Stop calling tools. Answer the operator's latest request from the tool results already "
+    "in this conversation. Give the possible issues, then the critical issues and tasks, "
+    "when that is what was asked. Say what is unknown instead of guessing."
+)
+
+
+@dataclass
+class ApprovalRequest:
+    tool: str
+    arguments: dict[str, object]
+
+
+@dataclass
+class ChatTurn:
+    text: str
+    approval: ApprovalRequest | None = None
+
+
+@dataclass
+class _Pause:
+    call_id: str
+    name: str
+    arguments: dict[str, object]
+    rest: list[ToolCall] = field(default_factory=list)
 
 
 class ChatSession:
@@ -28,6 +55,7 @@ class ChatSession:
         role_ceiling: Permission,
         workspace_ceiling: Permission,
         approver: Approver,
+        defer_writes: bool = False,
     ) -> None:
         self._llm = llm
         self._model = model
@@ -36,34 +64,89 @@ class ChatSession:
         self._role_ceiling = role_ceiling
         self._workspace_ceiling = workspace_ceiling
         self._approver = approver
+        self._defer_writes = defer_writes
+        self._pause: _Pause | None = None
         self.messages: list[Message] = [Message(role="system", content=system_prompt)]
 
     def say(self, text: str) -> str:
-        self.messages.append(Message(role="user", content=text))
-        for _ in range(6):
-            result = self._llm.complete(
-                model=self._model,
-                messages=self.messages,
-                tools=[tool.spec for tool in self._tools.values()],
-                response_model=None,
-                timeout_s=120,
-            )
-            if not result.tool_calls:
-                reply = result.message.content.strip()
-                self.messages.append(Message(role="assistant", content=reply))
-                return reply
-            self.messages.append(
-                Message(
-                    role="assistant", content=result.message.content, tool_calls=result.tool_calls
-                )
-            )
-            for call in result.tool_calls:
-                self.messages.append(self._run_tool(call.id, call.name, dict(call.arguments)))
-        reply = "I stopped after several tool calls. Ask me to continue."
-        self.messages.append(Message(role="assistant", content=reply))
-        return reply
+        return self.respond(text).text
 
-    def _run_tool(self, call_id: str, name: str, arguments: dict[str, object]) -> Message:
+    def respond(self, text: str) -> ChatTurn:
+        if self._pause is not None:
+            return self._paused_turn("Approve or reject the pending action first.")
+        self.messages.append(Message(role="user", content=text))
+        return self._drive(None, "")
+
+    def decide(self, approved: bool) -> ChatTurn:
+        pause = self._pause
+        if pause is None:
+            return ChatTurn(text="Nothing is waiting for approval.")
+        self._pause = None
+        if approved:
+            self.messages.append(self._execute(pause.call_id, pause.name, pause.arguments))
+        else:
+            self.messages.append(
+                self._tool_message(pause.call_id, "the operator rejected this action")
+            )
+        return self._drive(pause.rest, "")
+
+    def _paused_turn(self, text: str) -> ChatTurn:
+        pause = self._pause
+        if pause is None:
+            return ChatTurn(text=text)
+        return ChatTurn(
+            text=text,
+            approval=ApprovalRequest(tool=pause.name, arguments=pause.arguments),
+        )
+
+    def _drive(self, pending: list[ToolCall] | None, preface: str) -> ChatTurn:
+        calls = pending
+        for _ in range(TOOL_ROUNDS):
+            if calls is None:
+                result = self._complete(self.messages, with_tools=True)
+                if not result.tool_calls:
+                    reply = result.message.content.strip()
+                    self.messages.append(Message(role="assistant", content=reply))
+                    return ChatTurn(text=reply)
+                preface = result.message.content.strip()
+                self.messages.append(
+                    Message(
+                        role="assistant",
+                        content=result.message.content,
+                        tool_calls=result.tool_calls,
+                    )
+                )
+                calls = list(result.tool_calls)
+            while calls:
+                call = calls.pop(0)
+                outcome = self._prepare(call.id, call.name, dict(call.arguments))
+                if isinstance(outcome, _Pause):
+                    outcome.rest = calls
+                    self._pause = outcome
+                    return self._paused_turn(preface)
+                self.messages.append(outcome)
+            calls = None
+        return self._answer_from_evidence()
+
+    def _answer_from_evidence(self) -> ChatTurn:
+        result = self._complete(
+            [*self.messages, Message(role="user", content=_ANSWER_NOW)],
+            with_tools=False,
+        )
+        reply = result.message.content.strip() or "The gathered evidence did not support an answer."
+        self.messages.append(Message(role="assistant", content=reply))
+        return ChatTurn(text=reply)
+
+    def _complete(self, messages: Sequence[Message], *, with_tools: bool) -> LLMResult:
+        return self._llm.complete(
+            model=self._model,
+            messages=messages,
+            tools=[tool.spec for tool in self._tools.values()] if with_tools else None,
+            response_model=None,
+            timeout_s=120,
+        )
+
+    def _prepare(self, call_id: str, name: str, arguments: dict[str, object]) -> Message | _Pause:
         tool = self._tools.get(name)
         if tool is None:
             return self._tool_message(call_id, f"tool {name} is not available")
@@ -72,8 +155,17 @@ class ChatSession:
             require_permission(self._role_ceiling, tool.permission)
         except PermissionDenied as exc:
             return self._tool_message(call_id, str(exc))
-        if tool.permission != Permission.read and not self._approver(name, arguments):
-            return self._tool_message(call_id, "the operator rejected this action")
+        if tool.permission != Permission.read:
+            if self._defer_writes:
+                return _Pause(call_id=call_id, name=name, arguments=arguments)
+            if not self._approver(name, arguments):
+                return self._tool_message(call_id, "the operator rejected this action")
+        return self._execute(call_id, name, arguments)
+
+    def _execute(self, call_id: str, name: str, arguments: dict[str, object]) -> Message:
+        tool = self._tools.get(name)
+        if tool is None:
+            return self._tool_message(call_id, f"tool {name} is not available")
         try:
             raw = tool.execute(self._workspace, arguments)
         except Exception as exc:

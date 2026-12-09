@@ -75,6 +75,7 @@ class SecretPurpose(StrEnum):
     graylog = "graylog"
     sentry = "sentry"
     jira = "jira"
+    brain = "brain"
 
 
 class IntegrationKind(StrEnum):
@@ -84,6 +85,7 @@ class IntegrationKind(StrEnum):
     graylog = "graylog"
     sentry = "sentry"
     jira = "jira"
+    mcp = "mcp"
 
 
 class KnowledgeScope(StrEnum):

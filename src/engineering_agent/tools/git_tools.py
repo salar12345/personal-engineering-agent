@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from engineering_agent.core.errors import PolicyError
 from engineering_agent.domain.enums import Permission
 from engineering_agent.domain.git import ChangedFile
 from engineering_agent.domain.llm import ToolSpec
@@ -16,10 +17,46 @@ _OBJECT: dict[str, Any] = {"type": "object", "properties": {}}
 
 
 def _bound_change(ctx: WorkspaceContext, hosting: GitHosting) -> tuple[str, str]:
-    return ctx.binding["repository_id"], ctx.binding["change_request_id"]
+    _ = hosting
+    try:
+        return ctx.binding["repository_id"], ctx.binding["change_request_id"]
+    except KeyError as exc:
+        raise PolicyError("no change request is selected") from exc
 
 
 def git_tools(hosting: GitHosting, *, diff_budget_tokens: int = 24_000) -> list[Tool]:
+    def list_repos(ctx: WorkspaceContext, arguments: dict[str, object]) -> str:
+        _ = ctx
+        query = str(arguments.get("query") or "").lower()
+        repos = hosting.list_repositories()
+        if query:
+            repos = [item for item in repos if query in item.name.lower()]
+        shown = repos[:50]
+        return json.dumps(
+            {"repositories": [item.model_dump() for item in shown], "total": len(repos)}
+        )
+
+    def get_repo(ctx: WorkspaceContext, arguments: dict[str, object]) -> str:
+        _ = ctx
+        return hosting.get_repository(str(arguments["path"])).model_dump_json()
+
+    def browse_files(ctx: WorkspaceContext, arguments: dict[str, object]) -> str:
+        _ = ctx
+        paths = hosting.list_files(
+            str(arguments["repository"]),
+            str(arguments.get("path") or ""),
+            str(arguments.get("ref") or ""),
+        )
+        return json.dumps(paths)
+
+    def read_file(ctx: WorkspaceContext, arguments: dict[str, object]) -> str:
+        _ = ctx
+        return hosting.read_file(
+            str(arguments["repository"]),
+            str(arguments["path"]),
+            str(arguments.get("ref") or ""),
+        )
+
     def get_change(ctx: WorkspaceContext, arguments: dict[str, object]) -> str:
         _ = arguments
         repo, number = _bound_change(ctx, hosting)
@@ -95,6 +132,62 @@ def git_tools(hosting: GitHosting, *, diff_budget_tokens: int = 24_000) -> list[
         )
 
     return [
+        Tool(
+            spec(
+                "git_list_repositories",
+                "List repository paths. Pass query to narrow the list, for example serp.",
+                Permission.read,
+                {"type": "object", "properties": {"query": {"type": "string"}}},
+            ),
+            list_repos,
+        ),
+        Tool(
+            spec(
+                "git_get_repository",
+                "Read one repository by its path.",
+                Permission.read,
+                {
+                    "type": "object",
+                    "properties": {"path": {"type": "string"}},
+                    "required": ["path"],
+                },
+            ),
+            get_repo,
+        ),
+        Tool(
+            spec(
+                "git_list_files",
+                "List files in one repository directory.",
+                Permission.read,
+                {
+                    "type": "object",
+                    "properties": {
+                        "repository": {"type": "string"},
+                        "path": {"type": "string"},
+                        "ref": {"type": "string"},
+                    },
+                    "required": ["repository"],
+                },
+            ),
+            browse_files,
+        ),
+        Tool(
+            spec(
+                "git_read_file",
+                "Read one source file from a repository.",
+                Permission.read,
+                {
+                    "type": "object",
+                    "properties": {
+                        "repository": {"type": "string"},
+                        "path": {"type": "string"},
+                        "ref": {"type": "string"},
+                    },
+                    "required": ["repository", "path"],
+                },
+            ),
+            read_file,
+        ),
         Tool(
             spec("git_get_change_request", "Read the bound change request.", Permission.read),
             get_change,

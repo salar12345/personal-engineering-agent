@@ -16,9 +16,13 @@ from engineering_agent.domain.git import (
 
 class GitHosting(Protocol):
     def list_repositories(self) -> list[Repository]:
-        """Repositories that are both visible to the token and on the local allowlist."""
+        """Repositories on the local allowlist. This does not fetch each repository."""
 
     def get_repository(self, external_id: str) -> Repository: ...
+
+    def list_files(self, external_id: str, path: str = "", ref: str = "") -> list[str]: ...
+
+    def read_file(self, external_id: str, path: str, ref: str = "") -> str: ...
 
     def list_branches(self, external_id: str) -> list[Branch]: ...
 

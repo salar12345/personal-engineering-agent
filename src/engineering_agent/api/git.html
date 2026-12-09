@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GitLab code</title>
+  <style>
+    :root { color-scheme: light; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      background: #f7f3ee;
+      color: #1c1915;
+      font-family: "Segoe UI", "Helvetica Neue", sans-serif;
+    }
+    main {
+      width: min(420px, calc(100% - 32px));
+      background: #fffdf9;
+      border: 1px solid #e4dcd2;
+      border-radius: 20px;
+      padding: 24px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-family: Palatino, "Palatino Linotype", serif;
+      font-size: 28px;
+    }
+    p { margin: 0 0 16px; color: #6d645b; line-height: 1.45; }
+    form { display: flex; gap: 8px; }
+    input, button { font: inherit; }
+    input {
+      flex: 1;
+      border: 1px solid #e4dcd2;
+      border-radius: 999px;
+      padding: 12px 14px;
+    }
+    button {
+      border: 0;
+      border-radius: 999px;
+      padding: 12px 16px;
+      background: #9a3d1a;
+      color: #fff8f4;
+      cursor: pointer;
+    }
+    #result { margin-top: 16px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>GitLab code</h1>
+    <p>The password is saved. Type the code from your phone to finish connecting.</p>
+    <form id="code">
+      <input id="otp" inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code" autofocus>
+      <button type="submit">Continue</button>
+    </form>
+    <p id="result"></p>
+  </main>
+  <script>
+    const form = document.querySelector("#code");
+    const otp = document.querySelector("#otp");
+    const result = document.querySelector("#result");
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      result.textContent = "Checking the code…";
+      const response = await fetch("/v1/git/otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ otp: otp.value.trim() }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        result.textContent = payload.detail || "GitLab rejected that code.";
+        return;
+      }
+      result.textContent = "Connected. " + payload.repos + " repositories are available in chat.";
+    });
+  </script>
+</body>
+</html>

@@ -47,6 +47,10 @@ class IntegrationAuthError(EngineeringAgentError):
     """The vendor rejected the credential. The token is not included."""
 
 
+class OtpRequired(EngineeringAgentError):
+    """The password was accepted and the vendor is waiting for a second code."""
+
+
 class IntegrationError(EngineeringAgentError):
     """A vendor call failed after retries or with a non-retryable status."""
 

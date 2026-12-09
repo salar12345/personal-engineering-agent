@@ -39,6 +39,10 @@ PROFILES: dict[Role, RoleProfile] = {
         output_schema_name="TaskReport",
         tool_allowlist=[
             "fixture_lookup",
+            "git_list_repositories",
+            "git_get_repository",
+            "git_list_files",
+            "git_read_file",
             "git_get_change_request",
             "git_list_changed_files",
             "prepare_worktree",
@@ -56,11 +60,16 @@ PROFILES: dict[Role, RoleProfile] = {
             "grafana_annotations",
             "graylog_search",
             "graylog_patterns",
+            "brain",
         ],
         write_tools=["fixture_write"],
         system_prompt=(
             "You are a senior engineer working in one workspace. "
-            "Inspect before you edit. Write tools wait for human approval. " + UNTRUSTED_RULE
+            "Inspect before you edit. Write tools wait for human approval. "
+            "Sheypoor company knowledge is in the brain tools. Start with brain_list_services, "
+            "then read only the matching git repository. "
+            "After the evidence is enough, answer with possible issues and then critical issues and tasks. "
+            + UNTRUSTED_RULE
         ),
     ),
     Role.lead: RoleProfile(
@@ -68,12 +77,15 @@ PROFILES: dict[Role, RoleProfile] = {
         permission_ceiling=Permission.read,
         output_schema_name="TaskReport",
         tool_allowlist=[
+            "git_list_repositories",
+            "git_get_repository",
             "git_get_change_request",
             "git_list_changed_files",
             "git_list_checks",
             "jira_get_issue",
             "jira_board_issues",
             "jira_search",
+            "brain",
         ],
         system_prompt=(
             "You are a technical lead. Break the request into risks, dependencies, "
@@ -85,12 +97,15 @@ PROFILES: dict[Role, RoleProfile] = {
         permission_ceiling=Permission.write,
         output_schema_name="ReviewReport",
         tool_allowlist=[
+            "git_list_repositories",
+            "git_get_repository",
             "git_get_change_request",
             "git_list_changed_files",
             "git_get_file_patch",
             "git_list_comments",
             "git_list_checks",
             "git_compare",
+            "brain",
         ],
         write_tools=["publish_review_comment"],
         system_prompt=(
@@ -113,6 +128,7 @@ PROFILES: dict[Role, RoleProfile] = {
             "sentry_get_issue",
             "sentry_releases",
             "git_compare",
+            "brain",
         ],
         system_prompt=(
             "You investigate production symptoms with read-only tools. "

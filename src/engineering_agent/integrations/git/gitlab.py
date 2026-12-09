@@ -16,6 +16,7 @@ from engineering_agent.domain.git import (
     Repository,
     ReviewComment,
 )
+from engineering_agent.integrations.git.content import decode_file, refuse_secret_path
 from engineering_agent.integrations.http import send
 
 
@@ -28,6 +29,7 @@ class GitLabClient:
         token: str,
         allowlist: frozenset[str],
         base_url: str,
+        auth: str = "private-token",
         client: httpx.Client | None = None,
         timeout: float = 30.0,
     ) -> None:
@@ -36,7 +38,13 @@ class GitLabClient:
         root = base_url.rstrip("/")
         if not root.endswith("/api/v4"):
             root = f"{root}/api/v4"
-        headers = {"PRIVATE-TOKEN": token}
+        headers = {"Accept": "application/json"}
+        if auth == "bearer":
+            headers["Authorization"] = f"Bearer {token}"
+        elif auth == "cookie":
+            headers["Cookie"] = token
+        else:
+            headers["PRIVATE-TOKEN"] = token
         if client is None:
             self._client = httpx.Client(
                 base_url=root, headers=headers, timeout=httpx.Timeout(timeout)
@@ -54,7 +62,39 @@ class GitLabClient:
         return quote(external_id, safe="")
 
     def list_repositories(self) -> list[Repository]:
-        return [self.get_repository(external_id) for external_id in sorted(self._allowlist)]
+        return [
+            Repository(id=f"gitlab:{external_id}", name=external_id)
+            for external_id in sorted(self._allowlist)
+        ]
+
+    def list_files(self, external_id: str, path: str = "", ref: str = "") -> list[str]:
+        self._allowed(external_id)
+        params = {"per_page": "100"}
+        if path:
+            params["path"] = path
+        if ref:
+            params["ref"] = ref
+        payload = send(
+            self._client,
+            "GET",
+            f"/projects/{self._project(external_id)}/repository/tree",
+            params=params,
+            timeout=self._timeout,
+        ).json()
+        return [str(item.get("path") or "") for item in payload[:100] if isinstance(item, dict)]
+
+    def read_file(self, external_id: str, path: str, ref: str = "") -> str:
+        self._allowed(external_id)
+        refuse_secret_path(path)
+        params = {"ref": ref} if ref else None
+        payload = send(
+            self._client,
+            "GET",
+            f"/projects/{self._project(external_id)}/repository/files/{quote(path, safe='')}",
+            params=params,
+            timeout=self._timeout,
+        ).json()
+        return decode_file(str(payload.get("content") or ""), str(payload.get("encoding") or ""))
 
     def get_repository(self, external_id: str) -> Repository:
         self._allowed(external_id)

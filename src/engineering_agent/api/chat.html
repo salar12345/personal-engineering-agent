@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Engineering agent</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #1c1915;
+      --muted: #6d645b;
+      --line: #e4dcd2;
+      --paper: #f7f3ee;
+      --card: #fffdf9;
+      --user: #1c1915;
+      --agent: #fffdf9;
+      --accent: #9a3d1a;
+      --accent-ink: #fff8f4;
+      --warn: #f4e4c8;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      font-family: "Segoe UI", "Helvetica Neue", sans-serif;
+      background: var(--paper);
+      color: var(--ink);
+    }
+    .app {
+      max-width: 760px;
+      height: 100%;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      padding: 20px 20px 16px;
+    }
+    header {
+      display: flex;
+      align-items: end;
+      justify-content: space-between;
+      gap: 16px;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--line);
+    }
+    h1 {
+      margin: 0;
+      font-family: Palatino, "Palatino Linotype", "Iowan Old Style", serif;
+      font-size: 28px;
+      font-weight: 600;
+      letter-spacing: -0.03em;
+    }
+    .sub { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+    .controls { display: flex; gap: 8px; align-items: center; }
+    select, button, textarea {
+      font: inherit;
+      color: inherit;
+    }
+    select, .ghost {
+      background: transparent;
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 6px 12px;
+    }
+    .ghost { cursor: pointer; }
+    .ghost:hover { border-color: var(--ink); }
+    #log {
+      flex: 1;
+      overflow: auto;
+      padding: 18px 0;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .bubble {
+      max-width: 85%;
+      padding: 10px 14px;
+      border-radius: 16px;
+      white-space: pre-wrap;
+      line-height: 1.45;
+    }
+    .user { align-self: end; background: var(--user); color: #f7f3ee; border-bottom-right-radius: 4px; }
+    .agent { align-self: start; background: var(--agent); border: 1px solid var(--line); border-bottom-left-radius: 4px; }
+    .notice { align-self: stretch; color: var(--muted); font-size: 13px; }
+    .approval {
+      align-self: stretch;
+      background: var(--warn);
+      border-radius: 16px;
+      padding: 14px;
+    }
+    .approval h2 { margin: 0 0 8px; font-size: 15px; }
+    .approval pre {
+      margin: 0 0 12px;
+      white-space: pre-wrap;
+      font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      font-size: 12px;
+    }
+    .approval .row { display: flex; gap: 8px; }
+    .approval button {
+      border: 0;
+      border-radius: 999px;
+      padding: 8px 14px;
+      cursor: pointer;
+    }
+    .yes { background: var(--accent); color: var(--accent-ink); }
+    .no { background: transparent; border: 1px solid var(--ink) !important; }
+    form { display: flex; gap: 8px; align-items: end; }
+    textarea {
+      flex: 1;
+      resize: none;
+      min-height: 52px;
+      max-height: 160px;
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      padding: 12px 14px;
+      background: var(--card);
+    }
+    textarea:focus { outline: 2px solid #e7c3b4; border-color: var(--accent); }
+    #send {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border: 0;
+      border-radius: 999px;
+      padding: 12px 16px;
+      cursor: pointer;
+    }
+    #send:disabled, .approval button:disabled { opacity: 0.5; cursor: default; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <div>
+        <h1>Engineering agent</h1>
+        <p class="sub">This chat stays on this computer.</p>
+      </div>
+      <div class="controls">
+        <select id="role" aria-label="Role">
+          <option value="engineer">engineer</option>
+          <option value="reviewer">reviewer</option>
+          <option value="lead">lead</option>
+          <option value="devops">devops</option>
+        </select>
+        <button class="ghost" id="fresh" type="button">New chat</button>
+      </div>
+    </header>
+    <div id="log" aria-live="polite"></div>
+    <form id="composer">
+      <textarea id="message" rows="2" placeholder="Ask about a ticket, a dashboard, or the logs" autofocus></textarea>
+      <button id="send" type="submit">Send</button>
+    </form>
+  </div>
+  <script>
+    const log = document.querySelector("#log");
+    const form = document.querySelector("#composer");
+    const message = document.querySelector("#message");
+    const send = document.querySelector("#send");
+    const role = document.querySelector("#role");
+    const fresh = document.querySelector("#fresh");
+    const storageKey = "engineering-agent-session";
+    let sessionId = localStorage.getItem(storageKey) || "";
+    let busy = false;
+
+    function add(className, text) {
+      const node = document.createElement("div");
+      node.className = "bubble " + className;
+      node.textContent = text;
+      log.appendChild(node);
+      log.scrollTop = log.scrollHeight;
+      return node;
+    }
+
+    function setBusy(value) {
+      busy = value;
+      send.disabled = value;
+      message.disabled = value;
+    }
+
+    async function post(path, body) {
+      const response = await fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify(body),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const detail = payload.detail || "The chat request failed.";
+        throw new Error(typeof detail === "string" ? detail : "The chat request failed.");
+      }
+      return payload;
+    }
+
+    function remember(payload) {
+      if (payload.session_id) {
+        sessionId = payload.session_id;
+        localStorage.setItem(storageKey, sessionId);
+      }
+      (payload.notices || []).forEach((notice) => add("notice", notice));
+      if (payload.reply) add("agent", payload.reply);
+      if (payload.approval) showApproval(payload.approval);
+    }
+
+    function showApproval(approval) {
+      const card = document.createElement("div");
+      card.className = "approval";
+      const title = document.createElement("h2");
+      title.textContent = "Approve " + approval.tool + "?";
+      const args = document.createElement("pre");
+      args.textContent = JSON.stringify(approval.arguments || {}, null, 2);
+      const row = document.createElement("div");
+      row.className = "row";
+      const yes = document.createElement("button");
+      yes.className = "yes";
+      yes.type = "button";
+      yes.textContent = "Approve";
+      const no = document.createElement("button");
+      no.className = "no";
+      no.type = "button";
+      no.textContent = "Reject";
+      row.append(yes, no);
+      card.append(title, args, row);
+      log.appendChild(card);
+      log.scrollTop = log.scrollHeight;
+      setBusy(true);
+      message.disabled = true;
+      const choose = async (approved) => {
+        yes.disabled = true;
+        no.disabled = true;
+        try {
+          remember(await post("/v1/chat/decision", { session_id: sessionId, approved }));
+        } catch (error) {
+          add("agent", error.message);
+        } finally {
+          setBusy(false);
+        }
+      };
+      yes.addEventListener("click", () => choose(true));
+      no.addEventListener("click", () => choose(false));
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const text = message.value.trim();
+      if (!text || busy) return;
+      add("user", text);
+      message.value = "";
+      setBusy(true);
+      try {
+        remember(await post("/v1/chat", { session_id: sessionId || null, message: text, role: role.value }));
+      } catch (error) {
+        add("agent", error.message);
+      } finally {
+        if (!log.querySelector(".approval button:not([disabled])")) setBusy(false);
+        message.focus();
+      }
+    });
+
+    message.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && !event.shiftKey) {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
+
+    fresh.addEventListener("click", () => {
+      sessionId = "";
+      localStorage.removeItem(storageKey);
+      log.replaceChildren();
+      message.focus();
+    });
+
+    role.addEventListener("change", () => {
+      sessionId = "";
+      localStorage.removeItem(storageKey);
+      log.replaceChildren();
+    });
+  </script>
+</body>
+</html>

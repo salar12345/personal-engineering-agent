@@ -32,6 +32,32 @@ def test_health_and_local_token() -> None:
     assert authed.json()["operator"] is True
 
 
+class _FakeChat:
+    def send(self, session_id: str | None, message: str, role: str) -> dict[str, object]:
+        _ = (session_id, message, role)
+        return {"session_id": "s1", "reply": "pong", "notices": [], "approval": None}
+
+    def decide(self, session_id: str, approved: bool) -> dict[str, object]:
+        _ = approved
+        return {"session_id": session_id, "reply": "done", "notices": [], "approval": None}
+
+
+def test_browser_chat_uses_the_page_cookie() -> None:
+    app = create_app(Runtime(settings=Settings(), token="local-token", chat=_FakeChat()))
+    anon = TestClient(app)
+    assert anon.post("/v1/chat", json={"message": "hi"}).status_code == 401
+    browser = TestClient(app)
+    page = browser.get("/")
+    assert page.status_code == 200
+    assert "Engineering agent" in page.text
+    git_page = browser.get("/git")
+    assert git_page.status_code == 200
+    assert "GitLab code" in git_page.text
+    reply = browser.post("/v1/chat", json={"message": "hi", "role": "engineer"})
+    assert reply.status_code == 200
+    assert reply.json()["reply"] == "pong"
+
+
 def test_cipher_round_trip() -> None:
     cipher = Cipher(b"k" * 32)
     ciphertext, nonce = cipher.encrypt("super-secret-token")

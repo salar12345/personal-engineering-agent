@@ -14,6 +14,7 @@ from engineering_agent.domain.git import (
     Repository,
     ReviewComment,
 )
+from engineering_agent.integrations.git.content import decode_file, refuse_secret_path
 from engineering_agent.integrations.http import send
 
 
@@ -49,10 +50,35 @@ class GitHubClient:
             raise PermissionDenied("repository is not on the workspace allowlist")
 
     def list_repositories(self) -> list[Repository]:
-        found: list[Repository] = []
-        for external_id in sorted(self._allowlist):
-            found.append(self.get_repository(external_id))
-        return found
+        return [
+            Repository(id=f"github:{external_id}", name=external_id)
+            for external_id in sorted(self._allowlist)
+        ]
+
+    def list_files(self, external_id: str, path: str = "", ref: str = "") -> list[str]:
+        self._allowed(external_id)
+        location = f"/repos/{external_id}/contents"
+        if path:
+            location = f"{location}/{path}"
+        params = {"ref": ref} if ref else None
+        payload = send(
+            self._client, "GET", location, params=params, timeout=self._timeout
+        ).json()
+        if isinstance(payload, dict):
+            return [str(payload.get("path") or path)]
+        return [str(item.get("path") or "") for item in payload[:100] if isinstance(item, dict)]
+
+    def read_file(self, external_id: str, path: str, ref: str = "") -> str:
+        self._allowed(external_id)
+        refuse_secret_path(path)
+        location = f"/repos/{external_id}/contents/{path}"
+        params = {"ref": ref} if ref else None
+        payload = send(
+            self._client, "GET", location, params=params, timeout=self._timeout
+        ).json()
+        if not isinstance(payload, dict):
+            raise PermissionDenied("path is a directory")
+        return decode_file(str(payload.get("content") or ""), str(payload.get("encoding") or ""))
 
     def get_repository(self, external_id: str) -> Repository:
         self._allowed(external_id)

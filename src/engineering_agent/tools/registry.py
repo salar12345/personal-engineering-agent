@@ -11,7 +11,7 @@ def select_tools(role: Role, tools: list[Tool], *, writes_enabled: bool) -> list
     allowed = set(profile_tools(role, writes_enabled=writes_enabled))
     selected: list[Tool] = []
     for tool in tools:
-        if tool.name not in allowed:
+        if tool.name not in allowed and not (tool.name.startswith("brain_") and "brain" in allowed):
             continue
         if tool.permission == Permission.admin:
             continue
