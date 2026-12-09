@@ -1,0 +1,158 @@
+[project]
+name = "engineering-agent"
+version = "0.1.0"
+description = "Personal, company-independent engineering agent."
+readme = "docs/roadmap.md"
+requires-python = ">=3.11"
+dependencies = [
+    "alembic>=1.14",
+    "cryptography>=44.0",
+    "fastapi>=0.115",
+    "httpx>=0.28",
+    "pgvector>=0.3.6",
+    "psycopg[binary]>=3.2",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "sqlalchemy>=2.0.36",
+    "structlog>=24.4",
+    "typer>=0.15",
+    "uvicorn>=0.32",
+]
+
+[project.optional-dependencies]
+knowledge = ["fastembed>=0.4"]
+dev = [
+    "import-linter>=2.1",
+    "mypy>=1.13",
+    "pytest>=8.3",
+    "ruff>=0.8",
+]
+
+[project.scripts]
+agent = "engineering_agent.cli:main"
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+packages = ["engineering_agent"]
+mypy_path = "src"
+plugins = ["pydantic.mypy"]
+warn_unused_ignores = true
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: requires local Postgres with pgvector",
+    "slow: may download a local embedding model",
+]
+addopts = "-q"
+
+[tool.importlinter]
+root_packages = ["engineering_agent"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Domain stays free of delivery, storage, and vendors"
+type = "forbidden"
+source_modules = ["engineering_agent.domain"]
+forbidden_modules = [
+    "engineering_agent.api",
+    "engineering_agent.application",
+    "engineering_agent.integrations",
+    "engineering_agent.llm",
+    "engineering_agent.orchestration",
+    "engineering_agent.persistence",
+    "engineering_agent.tools",
+    "fastapi",
+    "httpx",
+    "sqlalchemy",
+]
+
+[[tool.importlinter.contracts]]
+name = "Orchestrator depends on ports"
+type = "forbidden"
+source_modules = ["engineering_agent.orchestration"]
+forbidden_modules = [
+    "engineering_agent.api",
+    "engineering_agent.integrations",
+    "engineering_agent.llm.openai_chat",
+    "engineering_agent.llm.xai_responses",
+    "engineering_agent.persistence",
+    "fastapi",
+    "httpx",
+    "sqlalchemy",
+]
+
+[[tool.importlinter.contracts]]
+name = "Vendor adapters stay out of orchestration and HTTP delivery"
+type = "forbidden"
+source_modules = [
+    "engineering_agent.llm.openai_chat",
+    "engineering_agent.llm.xai_responses",
+    "engineering_agent.integrations",
+]
+forbidden_modules = [
+    "engineering_agent.api",
+    "engineering_agent.orchestration",
+]
+
+[[tool.importlinter.contracts]]
+name = "Services do not import concrete vendor clients"
+type = "forbidden"
+source_modules = ["engineering_agent.application"]
+forbidden_modules = [
+    "engineering_agent.integrations.git.github",
+    "engineering_agent.integrations.git.gitlab",
+    "engineering_agent.integrations.grafana.client",
+    "engineering_agent.integrations.graylog.client",
+    "engineering_agent.integrations.sentry.client",
+    "engineering_agent.integrations.jira.client",
+    "engineering_agent.llm.openai_chat",
+    "engineering_agent.llm.xai_responses",
+]
+
+[[tool.importlinter.contracts]]
+name = "CLI and API do not import vendor adapters"
+type = "forbidden"
+source_modules = ["engineering_agent.cli", "engineering_agent.api"]
+forbidden_modules = [
+    "engineering_agent.integrations.git.github",
+    "engineering_agent.integrations.git.gitlab",
+    "engineering_agent.integrations.grafana.client",
+    "engineering_agent.integrations.graylog.client",
+    "engineering_agent.integrations.sentry.client",
+    "engineering_agent.integrations.jira.client",
+    "engineering_agent.llm.openai_chat",
+    "engineering_agent.llm.xai_responses",
+]
+ignore_imports = [
+    "engineering_agent.composition -> engineering_agent.integrations.git.github",
+    "engineering_agent.composition -> engineering_agent.integrations.git.gitlab",
+    "engineering_agent.composition -> engineering_agent.integrations.grafana.client",
+    "engineering_agent.composition -> engineering_agent.integrations.graylog.client",
+    "engineering_agent.composition -> engineering_agent.integrations.sentry.client",
+    "engineering_agent.composition -> engineering_agent.integrations.jira.client",
+    "engineering_agent.composition -> engineering_agent.llm.openai_chat",
+    "engineering_agent.composition -> engineering_agent.llm.xai_responses",
+]

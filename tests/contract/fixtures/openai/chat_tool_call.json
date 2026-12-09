@@ -1,0 +1,20 @@
+{
+  "id": "chat_test",
+  "choices": [
+    {
+      "finish_reason": "tool_calls",
+      "message": {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": "fixture_lookup", "arguments": "{\"key\": \"token\"}"}
+          }
+        ]
+      }
+    }
+  ],
+  "usage": {"prompt_tokens": 2, "completion_tokens": 1}
+}

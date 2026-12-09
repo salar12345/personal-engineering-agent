@@ -1,0 +1,8 @@
+# Non-secret configuration. Copy to $XDG_CONFIG_HOME/engineering-agent/config.toml.
+# Tokens, API keys, and the master key never belong in this file.
+
+bind_host = "127.0.0.1"
+bind_port = 8765
+database_url = "postgresql+psycopg://agent_app:agent_app@127.0.0.1:5432/engineering_agent"
+migration_database_url = "postgresql+psycopg://agent:agent@127.0.0.1:5432/engineering_agent"
+log_level = "INFO"

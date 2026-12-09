@@ -1,0 +1,7 @@
+{
+  "title": "Fix timeout",
+  "body": "handles slow calls",
+  "state": "open",
+  "head": {"ref": "fix-timeout", "sha": "abc123"},
+  "base": {"ref": "main"}
+}

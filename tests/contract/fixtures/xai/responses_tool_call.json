@@ -1,0 +1,13 @@
+{
+  "id": "resp_test",
+  "status": "completed",
+  "output": [
+    {
+      "type": "function_call",
+      "name": "fixture_lookup",
+      "arguments": "{\"key\": \"token\"}",
+      "call_id": "call_1"
+    }
+  ],
+  "usage": {"input_tokens": 3, "output_tokens": 4}
+}

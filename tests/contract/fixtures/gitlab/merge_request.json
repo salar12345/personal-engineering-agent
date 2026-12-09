@@ -1,0 +1,8 @@
+{
+  "title": "Fix timeout",
+  "description": "handles slow calls",
+  "state": "opened",
+  "source_branch": "fix-timeout",
+  "target_branch": "main",
+  "sha": "abc123"
+}

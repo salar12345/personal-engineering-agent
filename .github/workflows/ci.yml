@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: agent
+          POSTGRES_PASSWORD: agent
+          POSTGRES_DB: engineering_agent
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U agent -d engineering_agent"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      AGENT_DATABASE_URL: postgresql+psycopg://agent_app:agent_app@127.0.0.1:5432/engineering_agent
+      AGENT_MIGRATION_DATABASE_URL: postgresql+psycopg://agent:agent@127.0.0.1:5432/engineering_agent
+      AGENT_CONFIG_DIR: ${{ github.workspace }}/.ci-config
+      AGENT_DATA_DIR: ${{ github.workspace }}/.ci-data
+      AGENT_STATE_DIR: ${{ github.workspace }}/.ci-state
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install -e ".[dev]"
+      - name: Lint
+        run: ruff check src tests
+      - name: Types
+        run: mypy
+      - name: Import boundaries
+        run: lint-imports
+      - name: Migrate
+        run: alembic upgrade head
+      - name: Test
+        run: pytest --run-integration
