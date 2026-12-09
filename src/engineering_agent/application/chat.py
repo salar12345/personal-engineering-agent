@@ -13,6 +13,7 @@ from engineering_agent.domain.llm import LLMResult, Message, ModelRef, ToolCall
 from engineering_agent.domain.policy import require_permission
 from engineering_agent.llm.port import LLMPort
 from engineering_agent.tools.port import Tool, WorkspaceContext
+from engineering_agent.tools.teams_tools import TEAMS_SEND
 
 Approver = Callable[[str, dict[str, object]], bool]
 TOOL_ROUNDS = 10
@@ -56,6 +57,7 @@ class ChatSession:
         workspace_ceiling: Permission,
         approver: Approver,
         defer_writes: bool = False,
+        final_instruction: str | None = None,
     ) -> None:
         self._llm = llm
         self._model = model
@@ -65,11 +67,19 @@ class ChatSession:
         self._workspace_ceiling = workspace_ceiling
         self._approver = approver
         self._defer_writes = defer_writes
+        self._final_instruction = final_instruction or _ANSWER_NOW
         self._pause: _Pause | None = None
         self.messages: list[Message] = [Message(role="system", content=system_prompt)]
 
     def say(self, text: str) -> str:
         return self.respond(text).text
+
+    def revise(self, instruction: str) -> str:
+        self.messages.append(Message(role="user", content=instruction))
+        result = self._complete(self.messages, with_tools=False)
+        reply = result.message.content.strip()
+        self.messages.append(Message(role="assistant", content=reply))
+        return reply
 
     def respond(self, text: str) -> ChatTurn:
         if self._pause is not None:
@@ -130,7 +140,7 @@ class ChatSession:
 
     def _answer_from_evidence(self) -> ChatTurn:
         result = self._complete(
-            [*self.messages, Message(role="user", content=_ANSWER_NOW)],
+            [*self.messages, Message(role="user", content=self._final_instruction)],
             with_tools=False,
         )
         reply = result.message.content.strip() or "The gathered evidence did not support an answer."
@@ -151,11 +161,12 @@ class ChatSession:
         if tool is None:
             return self._tool_message(call_id, f"tool {name} is not available")
         try:
-            require_permission(self._workspace_ceiling, tool.permission)
             require_permission(self._role_ceiling, tool.permission)
+            if tool.name != TEAMS_SEND:
+                require_permission(self._workspace_ceiling, tool.permission)
         except PermissionDenied as exc:
             return self._tool_message(call_id, str(exc))
-        if tool.permission != Permission.read:
+        if tool.permission != Permission.read and tool.name != TEAMS_SEND:
             if self._defer_writes:
                 return _Pause(call_id=call_id, name=name, arguments=arguments)
             if not self._approver(name, arguments):

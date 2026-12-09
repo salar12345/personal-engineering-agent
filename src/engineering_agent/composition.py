@@ -77,6 +77,7 @@ from engineering_agent.tools.jira_tools import jira_tools
 from engineering_agent.tools.observability import observability_tools
 from engineering_agent.tools.port import Tool, WorkspaceContext
 from engineering_agent.tools.registry import select_tools
+from engineering_agent.tools.teams_tools import teams_tools
 from engineering_agent.tools.worktree import worktree_tools
 from engineering_agent.worker.loop import claim_next, reclaim_stale
 
@@ -218,12 +219,119 @@ def build_api(settings: Settings | None = None) -> FastAPI:
             token=context.token,
             chat=_browser_chat(context),
             finish_git=lambda otp: _finish_git(context, otp),
+            teams_status=_start_teams(context),
         )
     )
 
 
 def command_runner() -> CommandRunner:
     return CommandRunner()
+
+
+def _teams_mailbox(
+    context: AppContext, workspace_id: UUID
+) -> tuple[Any, str | None]:
+    from engineering_agent.teams_loop import open_mailbox
+
+    try:
+        secret = context.secrets.reveal(workspace_id, "teams")
+    except SecretNotFound:
+        secret = ""
+    if not secret:
+        from engineering_agent.integrations.teams.chrome_ui import ChromeTeams
+
+        return (
+            ChromeTeams(context.settings.paths.state_dir / "teams-chrome"),
+            "Teams messages are sent through the Chrome window on this computer.",
+        )
+
+    def save(updated: str) -> None:
+        context.secrets.set_secret(workspace_id, "teams", updated)
+
+    try:
+        return open_mailbox(secret, save), None
+    except IntegrationAuthError:
+        return None, "Teams rejected the saved login. Open /teams to connect again."
+
+
+_TEAMS_REPLY_PROMPT = (
+    "You are غلام replying in a private Microsoft Teams chat. "
+    "The text you write is sent to the colleague. "
+    "Write the entire reply in Persian. "
+    "Answer the latest colleague message directly and correctly. "
+    "A greeting gets a short Persian greeting. A question gets the answer to that question. "
+    "Use read tools only when the message needs a fact from Jira, git, Grafana, Graylog, or "
+    "company knowledge. Do not guess. If the fact is unavailable, say so in Persian. "
+    "Do not introduce yourself. Do not mention tools. Do not write a report to the operator. "
+    "Output only the Persian reply."
+)
+_TEAMS_FINAL = (
+    "Stop calling tools. Using only the facts already gathered, write the Persian reply "
+    "to the colleague's latest message. Output only that reply."
+)
+_PERSIAN_REWRITE = "این پاسخ را کامل به فارسی بازنویسی کن و فقط همان پاسخ را بنویس."
+
+
+def mostly_persian(text: str) -> bool:
+    arabic = sum(1 for char in text if "\u0600" <= char <= "\u06ff")
+    latin = sum(1 for char in text if ("A" <= char <= "Z") or ("a" <= char <= "z"))
+    return arabic > 0 and arabic >= latin
+
+
+def persian_reply(reply: str, rewrite: Callable[[str], str]) -> str:
+    cleaned = reply.strip()
+    if mostly_persian(cleaned):
+        return cleaned
+    revised = rewrite(_PERSIAN_REWRITE).strip()
+    return revised or cleaned
+
+
+def _reject_unattended(_name: str, _arguments: dict[str, object]) -> bool:
+    return False
+
+
+def _start_teams(context: AppContext) -> Callable[[], dict[str, object]]:
+    from engineering_agent.teams_loop import start_teams
+
+    def load_secret() -> str | None:
+        raw_id = read_active_workspace(context.settings.paths.active_workspace_file)
+        if raw_id is None:
+            return None
+        try:
+            secret = context.secrets.reveal(UUID(raw_id), "teams")
+        except SecretNotFound:
+            return None
+        return secret or None
+
+    def save_secret(secret: str) -> None:
+        raw_id = read_active_workspace(context.settings.paths.active_workspace_file)
+        if raw_id is None:
+            raise NotFound("no active workspace")
+        context.secrets.set_secret(UUID(raw_id), "teams", secret)
+
+    def answer(text: str) -> str:
+        raw_id = read_active_workspace(context.settings.paths.active_workspace_file)
+        if raw_id is None:
+            raise NotFound("no active workspace")
+        workspace = context.workspaces.require_active(UUID(raw_id))
+        session, _notices = build_chat(
+            context,
+            workspace,
+            Role.engineer,
+            _reject_unattended,
+            system_prompt=_TEAMS_REPLY_PROMPT,
+            final_instruction=_TEAMS_FINAL,
+            omit_tools=("teams_send_message",),
+        )
+        reply = session.say(text)
+        return persian_reply(reply, session.revise)
+
+    return start_teams(
+        load_secret=load_secret,
+        save_secret=save_secret,
+        answer=answer,
+        state_path=context.settings.paths.state_dir / "teams-state.json",
+    )
 
 
 def assign_model(context: AppContext, workspace_id: UUID, role: Role, model: ModelRef) -> None:
@@ -452,15 +560,21 @@ def build_chat(
     approver: Callable[[str, dict[str, object]], bool],
     *,
     defer_writes: bool = False,
+    system_prompt: str | None = None,
+    final_instruction: str | None = None,
+    omit_tools: tuple[str, ...] = (),
 ) -> tuple[ChatSession, list[str]]:
     model = assigned_model(context, workspace.id, role)
     profile = PROFILES[role]
     tools, notices = _tools_for(context, workspace, role, {})
+    if omit_tools:
+        blocked = set(omit_tools)
+        tools = [tool for tool in tools if tool.name not in blocked]
     session = ChatSession(
         llm=build_llm(context, workspace.id, model),
         model=model,
         tools=tools,
-        system_prompt=chat_prompt(profile.system_prompt),
+        system_prompt=system_prompt or chat_prompt(profile.system_prompt),
         workspace=WorkspaceContext(
             workspace_id=workspace.id,
             data_dir=str(context.settings.paths.workspace_dir(str(workspace.id))),
@@ -470,6 +584,7 @@ def build_chat(
         workspace_ceiling=workspace.permission_ceiling,
         approver=approver,
         defer_writes=defer_writes,
+        final_instruction=final_instruction,
     )
     return session, notices
 
@@ -542,6 +657,11 @@ def _tools_for(
         notices.append(notice)
     if tracker is not None:
         available.extend(jira_tools(tracker))
+    mailbox, notice = _teams_mailbox(context, workspace.id)
+    if notice:
+        notices.append(notice)
+    if mailbox is not None:
+        available.extend(teams_tools(mailbox))
     return select_tools(role, available, writes_enabled=writes), notices
 
 

@@ -61,6 +61,8 @@ PROFILES: dict[Role, RoleProfile] = {
             "graylog_search",
             "graylog_patterns",
             "brain",
+            "teams_list_people",
+            "teams_send_message",
         ],
         write_tools=["fixture_write"],
         system_prompt=(
@@ -69,6 +71,10 @@ PROFILES: dict[Role, RoleProfile] = {
             "Sheypoor company knowledge is in the brain tools. Start with brain_list_services, "
             "then read only the matching git repository. "
             "After the evidence is enough, answer with possible issues and then critical issues and tasks. "
+            "Do not answer someone's existing Teams chat. Private chats are answered "
+            "automatically by غلام. Call teams_send_message only when the operator gives "
+            "the exact text to send. That send happens immediately, with no approval. "
+            "Never write من غلام هستم. Every Teams message starts with من غلام سالار هستم. "
             + UNTRUSTED_RULE
         ),
     ),

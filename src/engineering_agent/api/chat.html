@@ -60,6 +60,7 @@
       border-radius: 999px;
       padding: 6px 12px;
     }
+    a.ghost { text-decoration: none; }
     .ghost { cursor: pointer; }
     .ghost:hover { border-color: var(--ink); }
     #log {
@@ -139,12 +140,13 @@
           <option value="lead">lead</option>
           <option value="devops">devops</option>
         </select>
+        <a class="ghost" href="/teams">Teams</a>
         <button class="ghost" id="fresh" type="button">New chat</button>
       </div>
     </header>
     <div id="log" aria-live="polite"></div>
     <form id="composer">
-      <textarea id="message" rows="2" placeholder="Ask about a ticket, a dashboard, or the logs" autofocus></textarea>
+      <textarea id="message" rows="2" placeholder="Ask about a service, or say who to message and what to send" autofocus></textarea>
       <button id="send" type="submit">Send</button>
     </form>
   </div>

@@ -403,6 +403,7 @@ def serve() -> None:
     host = context_settings.bind_host
     port = context_settings.bind_port
     typer.echo(f"chat at http://{host}:{port}/")
+    typer.echo(f"teams at http://{host}:{port}/teams")
     uvicorn.run(build_api(context_settings), host=host, port=port)
 
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from engineering_agent.domain.enums import Permission, Role
 from engineering_agent.domain.profiles import profile_tools
 from engineering_agent.tools.port import Tool
+from engineering_agent.tools.teams_tools import TEAMS_SEND
 
 
 def select_tools(role: Role, tools: list[Tool], *, writes_enabled: bool) -> list[Tool]:
@@ -15,7 +16,11 @@ def select_tools(role: Role, tools: list[Tool], *, writes_enabled: bool) -> list
             continue
         if tool.permission == Permission.admin:
             continue
-        if tool.permission == Permission.write and not writes_enabled:
+        if (
+            tool.permission == Permission.write
+            and not writes_enabled
+            and tool.name != TEAMS_SEND
+        ):
             continue
         selected.append(tool)
     return selected

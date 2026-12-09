@@ -22,6 +22,7 @@ from engineering_agent.core.errors import (
 
 CHAT_PAGE = Path(__file__).with_name("chat.html").read_text(encoding="utf-8")
 GIT_PAGE = Path(__file__).with_name("git.html").read_text(encoding="utf-8")
+TEAMS_PAGE = Path(__file__).with_name("teams.html").read_text(encoding="utf-8")
 COOKIE = "engineering_agent"
 
 
@@ -38,6 +39,7 @@ class Runtime:
     whoami: Callable[[], dict[str, object]] | None = None
     chat: ChatPort | None = None
     finish_git: Callable[[str], dict[str, object]] | None = None
+    teams_status: Callable[[], dict[str, object]] | None = None
 
 
 class ChatIn(BaseModel):
@@ -95,6 +97,23 @@ def create_app(runtime: Runtime) -> FastAPI:
         response = HTMLResponse(GIT_PAGE)
         response.set_cookie(COOKIE, runtime.token, httponly=True, samesite="strict", path="/")
         return response
+
+    @app.get("/teams", response_class=HTMLResponse)
+    def teams_page() -> HTMLResponse:
+        response = HTMLResponse(TEAMS_PAGE)
+        response.set_cookie(COOKIE, runtime.token, httponly=True, samesite="strict", path="/")
+        return response
+
+    @app.get("/v1/teams")
+    def teams(_: None = Depends(require_token)) -> dict[str, object]:
+        if runtime.teams_status is None:
+            return {
+                "connected": False,
+                "user_code": "",
+                "verification_uri": "",
+                "detail": "Teams watcher is not running.",
+            }
+        return runtime.teams_status()
 
     @app.post("/v1/git/otp")
     def git_otp(body: GitCodeIn, _: None = Depends(require_token)) -> dict[str, object]:

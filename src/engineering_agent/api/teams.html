@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Teams</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #1c1915;
+      --muted: #6d645b;
+      --line: #e4dcd2;
+      --paper: #f7f3ee;
+      --card: #fffdf9;
+      --accent: #9a3d1a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "Helvetica Neue", sans-serif;
+      background: var(--paper);
+      color: var(--ink);
+    }
+    main { max-width: 640px; margin: 0 auto; padding: 28px 20px 40px; }
+    h1 {
+      margin: 0;
+      font-family: Palatino, "Palatino Linotype", "Iowan Old Style", serif;
+      font-size: 32px;
+      font-weight: 600;
+      letter-spacing: -0.03em;
+    }
+    a { color: var(--accent); }
+    p { line-height: 1.5; }
+    .muted { color: var(--muted); }
+    .code {
+      margin: 18px 0;
+      padding: 18px;
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 16px;
+      font-size: 40px;
+      letter-spacing: 0.18em;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Teams</h1>
+    <p class="muted">غلام answers a new private chat automatically and begins with «من غلام سالار هستم». Team channels are left alone.</p>
+    <p id="detail">Checking Microsoft sign-in.</p>
+    <div id="code" class="code" hidden></div>
+    <p id="link" hidden><a id="open" href="https://login.microsoft.com/device" target="_blank" rel="noopener">Open the Microsoft page</a> and enter the code above.</p>
+    <p><a href="/">Back to chat</a></p>
+  </main>
+  <script>
+    const detail = document.getElementById("detail");
+    const code = document.getElementById("code");
+    const link = document.getElementById("link");
+    const open = document.getElementById("open");
+    async function tick() {
+      const response = await fetch("/v1/teams", {credentials: "same-origin"});
+      if (!response.ok) {
+        detail.textContent = "Reload this page to check the sign-in.";
+        return;
+      }
+      const body = await response.json();
+      detail.textContent = body.detail || "";
+      if (body.user_code) {
+        code.hidden = false;
+        code.textContent = body.user_code;
+        link.hidden = false;
+        if (body.verification_uri) open.href = body.verification_uri;
+      } else {
+        code.hidden = true;
+        link.hidden = true;
+      }
+    }
+    tick();
+    setInterval(tick, 3000);
+  </script>
+</body>
+</html>

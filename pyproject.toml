@@ -132,6 +132,7 @@ forbidden_modules = [
     "engineering_agent.integrations.sentry.client",
     "engineering_agent.integrations.jira.client",
     "engineering_agent.integrations.mcp.client",
+    "engineering_agent.integrations.teams.client",
     "engineering_agent.llm.openai_chat",
     "engineering_agent.llm.xai_responses",
 ]
@@ -148,6 +149,7 @@ forbidden_modules = [
     "engineering_agent.integrations.sentry.client",
     "engineering_agent.integrations.jira.client",
     "engineering_agent.integrations.mcp.client",
+    "engineering_agent.integrations.teams.client",
     "engineering_agent.llm.openai_chat",
     "engineering_agent.llm.xai_responses",
 ]
@@ -159,6 +161,8 @@ ignore_imports = [
     "engineering_agent.composition -> engineering_agent.integrations.sentry.client",
     "engineering_agent.composition -> engineering_agent.integrations.jira.client",
     "engineering_agent.composition -> engineering_agent.integrations.mcp.client",
+    "engineering_agent.teams_loop -> engineering_agent.integrations.teams.client",
+    "engineering_agent.composition -> engineering_agent.integrations.teams.chrome_ui",
     "engineering_agent.composition -> engineering_agent.llm.openai_chat",
     "engineering_agent.composition -> engineering_agent.llm.xai_responses",
 ]
