@@ -482,6 +482,36 @@ def test_graylog_truncates_and_redacts() -> None:
         graylog.search(query="error", start=end - timedelta(hours=48), end=end)
 
 
+def test_sentry_session_login_then_lists_organizations() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/auth/login/sentry/":
+            return httpx.Response(
+                200, text='<input name="csrfmiddlewaretoken" value="csrf-token">'
+            )
+        if request.method == "POST" and request.url.path == "/auth/login/sentry/":
+            body = request.content.decode()
+            assert "csrf-token" in body
+            assert "password=secret" in body
+            return httpx.Response(200, text="ok")
+        if request.url.path == "/api/0/":
+            return httpx.Response(200, json={"user": {"email": "user@example.com"}})
+        if request.url.path == "/api/0/organizations/":
+            return httpx.Response(200, json=[{"slug": "acme"}])
+        raise AssertionError(request.url.path)
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="https://sentry.example"
+    )
+    sentry = SentryClient(
+        username="user@example.com",
+        password="secret",
+        organization="acme",
+        project_allowlist=frozenset(),
+        client=client,
+    )
+    assert sentry.organizations() == ["acme"]
+
+
 def test_sentry_allowlist() -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         raise AssertionError(request.url.path)

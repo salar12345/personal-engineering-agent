@@ -6,9 +6,11 @@ There is no resolve, ignore, assign, or delete call.
 
 from __future__ import annotations
 
+import re
+
 import httpx
 
-from engineering_agent.core.errors import PermissionDenied
+from engineering_agent.core.errors import IntegrationAuthError, PermissionDenied
 from engineering_agent.domain.observability import ErrorEvent, ErrorIssue, ReleaseStat, StackFrame
 from engineering_agent.integrations.http import send
 
@@ -17,7 +19,9 @@ class SentryClient:
     def __init__(
         self,
         *,
-        token: str,
+        token: str = "",
+        username: str = "",
+        password: str = "",
         organization: str,
         project_allowlist: frozenset[str],
         base_url: str = "https://sentry.io",
@@ -27,16 +31,60 @@ class SentryClient:
         self._org = organization
         self._allowlist = project_allowlist
         self._timeout = timeout
-        headers = {"Authorization": f"Bearer {token}"}
+        headers = {"Accept": "application/json"}
+        if token and not (username and password):
+            headers["Authorization"] = f"Bearer {token}"
         if client is None:
             self._client = httpx.Client(
                 base_url=base_url.rstrip("/"),
                 headers=headers,
                 timeout=httpx.Timeout(timeout),
+                follow_redirects=True,
             )
         else:
             client.headers.update(headers)
             self._client = client
+        if username and password:
+            self._login(username, password)
+
+    def _login(self, username: str, password: str) -> None:
+        page = self._client.get("/auth/login/sentry/", timeout=self._timeout)
+        if page.status_code >= 400:
+            raise IntegrationAuthError("HTTP 401")
+        match = re.search(r'name="csrfmiddlewaretoken" value="([^"]+)"', page.text)
+        if match is None:
+            raise IntegrationAuthError("HTTP 401")
+        root = str(self._client.base_url).rstrip("/")
+        posted = self._client.post(
+            "/auth/login/sentry/",
+            data={
+                "csrfmiddlewaretoken": match.group(1),
+                "op": "login",
+                "username": username,
+                "password": password,
+            },
+            headers={"Referer": f"{root}/auth/login/sentry/"},
+            timeout=self._timeout,
+        )
+        if posted.status_code >= 400:
+            raise IntegrationAuthError("HTTP 401")
+        who = send(self._client, "GET", "/api/0/", timeout=self._timeout).json()
+        user = who.get("user") if isinstance(who, dict) else None
+        if not isinstance(user, dict) or not user.get("email"):
+            raise IntegrationAuthError("HTTP 401")
+
+    def organizations(self) -> list[str]:
+        payload = send(self._client, "GET", "/api/0/organizations/", timeout=self._timeout).json()
+        return [str(item.get("slug")) for item in payload if item.get("slug")]
+
+    def project_slugs(self) -> list[str]:
+        payload = send(
+            self._client,
+            "GET",
+            f"/api/0/organizations/{self._org}/projects/",
+            timeout=self._timeout,
+        ).json()
+        return [str(item.get("slug")) for item in payload if item.get("slug")]
 
     def _allowed(self, project: str) -> None:
         if project not in self._allowlist:

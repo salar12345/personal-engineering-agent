@@ -693,6 +693,52 @@ def connect_graylog(
     return version
 
 
+def connect_sentry(
+    context: AppContext,
+    workspace_id: UUID,
+    *,
+    base_url: str,
+    username: str,
+    password: str,
+) -> tuple[str, list[str]]:
+    root = base_url.rstrip("/")
+    client = SentryClient(
+        username=username,
+        password=password,
+        organization="sentry",
+        project_allowlist=frozenset(),
+        base_url=root,
+    )
+    organizations = client.organizations()
+    if not organizations:
+        raise IntegrationError("Sentry did not return an organization")
+    organization = organizations[0]
+    client._org = organization
+    projects = client.project_slugs()
+    context.secrets.set_secret(workspace_id, SecretPurpose.sentry.value, password)
+    settings = json.dumps(
+        {
+            "username": username,
+            "auth": "session",
+            "organization": organization,
+            "projects": projects,
+        }
+    )
+    with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
+        session.execute(
+            text(
+                """
+                INSERT INTO integrations (id, workspace_id, kind, name, base_url, status, settings)
+                VALUES (:id, :workspace_id, 'sentry', 'sentry', :base_url, 'active', CAST(:settings AS jsonb))
+                ON CONFLICT (workspace_id, kind, name)
+                DO UPDATE SET base_url = EXCLUDED.base_url, status = 'active', settings = EXCLUDED.settings
+                """
+            ),
+            {"id": uuid4(), "workspace_id": workspace_id, "base_url": root, "settings": settings},
+        )
+    return organization, projects
+
+
 def connect_grafana(
     context: AppContext,
     workspace_id: UUID,
@@ -738,6 +784,17 @@ def connect_jira(
     board_id: int,
     project_key: str,
 ) -> None:
+    root = base_url.rstrip("/")
+    marker = "/secure/"
+    if marker in root:
+        root = root.split(marker, 1)[0]
+    JiraClient(
+        username=username,
+        password=password,
+        base_url=root,
+        project_key=project_key,
+        board_id=board_id,
+    )
     context.secrets.set_secret(workspace_id, SecretPurpose.jira.value, password)
     settings = json.dumps(
         {"username": username, "board_id": board_id, "project_key": project_key.upper()}
@@ -755,7 +812,7 @@ def connect_jira(
             {
                 "id": uuid4(),
                 "workspace_id": workspace_id,
-                "base_url": base_url.rstrip("/"),
+                "base_url": root,
                 "settings": settings,
             },
         )
@@ -1116,10 +1173,20 @@ def _observability(
 
                 def open_sentry(
                     base_url: str = base_url,
+                    username: str = username,
                     password: str = token,
                     organization: str = organization,
                     projects: frozenset[str] = projects,
+                    session_auth: bool = auth == "session",
                 ) -> SentryClient:
+                    if session_auth:
+                        return SentryClient(
+                            username=username,
+                            password=password,
+                            organization=organization,
+                            project_allowlist=projects,
+                            base_url=base_url,
+                        )
                     return SentryClient(
                         token=password,
                         organization=organization,

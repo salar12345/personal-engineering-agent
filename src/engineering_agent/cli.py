@@ -17,6 +17,7 @@ from engineering_agent.composition import (
     connect_grafana,
     connect_graylog,
     connect_jira,
+    connect_sentry,
     decide_task,
     finish_gitlab,
     list_repositories,
@@ -50,6 +51,7 @@ git_app = typer.Typer(no_args_is_help=True, add_completion=False)
 jira_app = typer.Typer(no_args_is_help=True, add_completion=False)
 grafana_app = typer.Typer(no_args_is_help=True, add_completion=False)
 graylog_app = typer.Typer(no_args_is_help=True, add_completion=False)
+sentry_app = typer.Typer(no_args_is_help=True, add_completion=False)
 app.add_typer(workspace_app, name="workspace")
 app.add_typer(secret_app, name="secret")
 app.add_typer(model_app, name="models")
@@ -60,6 +62,7 @@ app.add_typer(git_app, name="git")
 app.add_typer(jira_app, name="jira")
 app.add_typer(grafana_app, name="grafana")
 app.add_typer(graylog_app, name="graylog")
+app.add_typer(sentry_app, name="sentry")
 
 
 def _context() -> AppContext:
@@ -283,6 +286,27 @@ def graylog_connect(base_url: str, username: str) -> None:
     typer.echo(f"graylog {username} version={version}")
 
 
+@sentry_app.command("connect")
+def sentry_connect(base_url: str, username: str) -> None:
+    """Read the Sentry password from stdin. It is stored only after login succeeds."""
+    password = sys.stdin.read().strip()
+    if not password:
+        raise typer.BadParameter("sentry password stdin is empty")
+    context = _context()
+    try:
+        organization, projects = connect_sentry(
+            context,
+            _active(context),
+            base_url=base_url,
+            username=username,
+            password=password,
+        )
+    except IntegrationAuthError:
+        typer.echo("Sentry rejected that username or password. Nothing was stored.")
+        raise typer.Exit(code=1) from None
+    typer.echo(f"sentry {username} organization={organization} projects={len(projects)}")
+
+
 @grafana_app.command("connect")
 def grafana_connect(base_url: str, username: str) -> None:
     """Read the Grafana password from stdin. It is stored only after login succeeds."""
@@ -311,15 +335,19 @@ def jira_connect(base_url: str, username: str, board_id: int, project_key: str) 
     if not password:
         raise typer.BadParameter("jira password stdin is empty")
     context = _context()
-    connect_jira(
-        context,
-        _active(context),
-        base_url=base_url,
-        username=username,
-        password=password,
-        board_id=board_id,
-        project_key=project_key,
-    )
+    try:
+        connect_jira(
+            context,
+            _active(context),
+            base_url=base_url,
+            username=username,
+            password=password,
+            board_id=board_id,
+            project_key=project_key,
+        )
+    except IntegrationAuthError:
+        typer.echo("Jira rejected that username or password. Nothing was stored.")
+        raise typer.Exit(code=1) from None
     typer.echo(f"jira {project_key.upper()} board {board_id}")
 
 
