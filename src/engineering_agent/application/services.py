@@ -254,6 +254,11 @@ class RetentionService:
                 removed += self._retention.expire_payloads(
                     session, workspace.id, workspace.payload_retention_days, current
                 )
+                from engineering_agent.persistence.repositories.monitoring import MonitorRepository
+
+                removed += MonitorRepository().expire_findings(
+                    session, workspace.id, current - timedelta(days=workspace.payload_retention_days)
+                )
         return removed
 
     def purge_audit(self, now: datetime | None = None, keep_days: int = 365) -> int:

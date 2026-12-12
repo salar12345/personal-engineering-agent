@@ -25,3 +25,11 @@ The approval summary for a review comment is the comment body. The runner refuse
 `CommandRunner` accepts an argv list, sets `shell=False`, and scrubs the environment down to `PATH`, `HOME`, locale, and a fixed git identity. Git subcommands are `status`, `diff`, `checkout`, `add`, `commit`, `push`, `clone`, and `fetch`. Force push and a push of `main` or `master` are refused. The current branch is also checked before push. Worktree paths must stay under the workspace worktree root.
 
 No admin tool is registered. Nothing in the tool set merges or deploys.
+
+## Monitoring
+
+`agent serve` checks schedules once a minute. A workspace runs when `next_due_at` is due. The default interval is one hour, in the schedule timezone. One row per `(workspace, slot)` prevents a second run for the same slot. A locked run older than 15 minutes is queued again. A failed run is retried up to three times. `agent monitor run` and `POST /v1/monitoring/run` start a manual run. The local page is `/monitor`.
+
+Grafana uses the schedule's service and metric list and the existing PromQL templates. A missing series is not an incident. Graylog compares pattern counts with the previous run. Sentry skips an issue whose count and last seen time did not change. One integration failing is stored on the run and does not cancel the others.
+
+Findings that share a service or the same signature are one incident. The same fingerprint updates that incident. It resolves after a quiet interval and reopens if it returns within 24 hours. A notification is recorded for a new incident, a severity increase, a reopen, and a resolve, when the severity meets the workspace threshold. An unchanged incident does not notify again.

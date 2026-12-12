@@ -11,7 +11,7 @@ from typing import Any
 
 import httpx
 
-from engineering_agent.core.errors import PermissionDenied, PolicyError
+from engineering_agent.core.errors import EngineeringAgentError, PermissionDenied, PolicyError
 from engineering_agent.domain.enums import MetricKind
 from engineering_agent.domain.observability import (
     Annotation,
@@ -170,3 +170,26 @@ class GrafanaClient:
             Annotation(text=str(item.get("text") or ""), tags=list(item.get("tags") or []))
             for item in payload
         ]
+
+    def alert_states(self) -> list[str]:
+        try:
+            payload = send(
+                self._client,
+                "GET",
+                "/api/prometheus/grafana/api/v1/alerts",
+                timeout=self._timeout,
+            ).json()
+        except EngineeringAgentError:
+            return []
+        data = payload.get("data") if isinstance(payload, dict) else None
+        alerts = data.get("alerts") if isinstance(data, dict) else None
+        if not isinstance(alerts, list):
+            return []
+        firing: list[str] = []
+        for alert in alerts:
+            if not isinstance(alert, dict) or str(alert.get("state") or "") != "firing":
+                continue
+            raw_labels = alert.get("labels")
+            labels = raw_labels if isinstance(raw_labels, dict) else {}
+            firing.append(str(labels.get("alertname") or alert.get("name") or "alert"))
+        return firing

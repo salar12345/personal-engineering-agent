@@ -39,6 +39,8 @@ flowchart TD
 
 Engineer, lead, reviewer, and DevOps are role profiles: a prompt, a tool allowlist, a model assignment, and a permission ceiling. They are not separate processes. A handoff carries a question and evidence ids. It does not carry raw tool payloads.
 
+`agent serve` also ticks monitoring. Each active workspace has one schedule. A due slot becomes one `monitoring_runs` row. `claim_next_monitor` takes that row with `SKIP LOCKED`. Grafana, Graylog, and Sentry are collected independently. Deterministic rules open or update an incident. The DevOps model writes a report only when an incident opens, reopens, or gets more severe, and only when that role has a model assigned.
+
 ## Isolation
 
 Every company row is tied to `workspace_id`. Postgres policies compare that column with the transaction setting `app.workspace_id`. Operator mode (`*`) can list workspaces and cannot read secrets. Deleting a workspace calls `delete_workspace`, removes the data directory, and leaves an audit tombstone without contents.

@@ -18,7 +18,7 @@ Read dashboards, dashboard JSON, annotations, and templated Prometheus queries t
 
 ## Graylog
 
-`Authorization: Bearer` plus `X-Requested-By: engineering-agent`, which matches Graylog 5 and 6 token access. Searches use `/api/search/universal/absolute`, cap the range at 24 hours unless the task binding sets `allow_wide_logs`, return at most 200 messages, and truncate each message to 2 KB after redaction.
+`Authorization: Bearer` or HTTP basic auth, plus `X-Requested-By: engineering-agent`. Searches use `POST /api/views/search/sync`, cap the range at 24 hours unless the task binding sets `allow_wide_logs`, return at most 200 messages, and truncate each message to 2 KB after redaction. `patterns()` keeps the 20 most common messages.
 
 ## Sentry
 
@@ -26,4 +26,4 @@ Bearer token against `https://sentry.io` or a self-hosted base URL. Projects out
 
 ## Correlation
 
-The DevOps profile's report is `IncidentReport`. A confirmed finding must cite tool execution ids from the same task. The runner rejects a report that cites anything else. Hypotheses may be weaker, and they still cannot cite unknown ids.
+The DevOps profile's report is `IncidentReport`. A confirmed finding must cite ids from the same task or, for a monitoring run, from that run's findings. The runner rejects a report that cites anything else. Hypotheses may be weaker, and they still cannot cite unknown ids. Hourly monitoring uses the same report shape and skips the model when the DevOps role has no assignment.

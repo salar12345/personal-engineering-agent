@@ -21,6 +21,7 @@ from engineering_agent.composition import (
     decide_task,
     finish_gitlab,
     list_repositories,
+    manual_monitor,
     ping_model,
     resume_task,
     stage_gitlab,
@@ -52,6 +53,7 @@ jira_app = typer.Typer(no_args_is_help=True, add_completion=False)
 grafana_app = typer.Typer(no_args_is_help=True, add_completion=False)
 graylog_app = typer.Typer(no_args_is_help=True, add_completion=False)
 sentry_app = typer.Typer(no_args_is_help=True, add_completion=False)
+monitor_app = typer.Typer(no_args_is_help=True, add_completion=False)
 app.add_typer(workspace_app, name="workspace")
 app.add_typer(secret_app, name="secret")
 app.add_typer(model_app, name="models")
@@ -63,6 +65,7 @@ app.add_typer(jira_app, name="jira")
 app.add_typer(grafana_app, name="grafana")
 app.add_typer(graylog_app, name="graylog")
 app.add_typer(sentry_app, name="sentry")
+app.add_typer(monitor_app, name="monitor")
 
 
 def _context() -> AppContext:
@@ -374,6 +377,14 @@ def review(integration: str, repository: str, change_request: str) -> None:
     _echo_task(context, task)
 
 
+@monitor_app.command("run")
+def monitor_run() -> None:
+    """Run monitoring once for the active workspace."""
+    context = _context()
+    result = manual_monitor(context, _active(context))
+    typer.echo(f"{result.get('status')} {result.get('run_id')}")
+
+
 @app.command("worker")
 def worker() -> None:
     """Claim queued jobs until the queue is empty."""
@@ -432,6 +443,7 @@ def serve() -> None:
     port = context_settings.bind_port
     typer.echo(f"chat at http://{host}:{port}/")
     typer.echo(f"teams at http://{host}:{port}/teams")
+    typer.echo(f"monitor at http://{host}:{port}/monitor")
     uvicorn.run(build_api(context_settings), host=host, port=port)
 
 

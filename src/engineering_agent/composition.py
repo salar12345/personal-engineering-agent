@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 from uuid import UUID, uuid4
 
@@ -30,6 +30,7 @@ from engineering_agent.core.errors import (
     IntegrationError,
     InvalidRequest,
     NotFound,
+    PolicyError,
     SecretNotFound,
 )
 from engineering_agent.core.files import (
@@ -49,9 +50,11 @@ from engineering_agent.domain.enums import (
     WireProtocol,
 )
 from engineering_agent.domain.llm import LLMResult, Message, ModelRef
+from engineering_agent.domain.monitoring import MAX_ATTEMPTS, monitoring_slot
 from engineering_agent.domain.policy import ensure_model_storage_allowed, permission_allows
 from engineering_agent.domain.profiles import PROFILES
 from engineering_agent.domain.records import TaskRecord, WorkspaceView
+from engineering_agent.domain.reports import IncidentReport, validate_incident_evidence
 from engineering_agent.integrations.git.github import GitHubClient
 from engineering_agent.integrations.git.gitlab import GitLabClient
 from engineering_agent.integrations.git.gitlab_login import gitlab_sign_in
@@ -220,6 +223,7 @@ def build_api(settings: Settings | None = None) -> FastAPI:
             chat=_browser_chat(context),
             finish_git=lambda otp: _finish_git(context, otp),
             teams_status=_start_teams(context),
+            monitor=_start_monitor(context),
         )
     )
 
@@ -551,6 +555,219 @@ def worker_once(context: AppContext) -> bool:
             {"status": job_status.value, "task_id": task_id},
         )
     return True
+
+
+def monitor_tick(context: AppContext) -> int:
+    from engineering_agent.persistence.repositories.monitoring import MonitorRepository
+
+    now = datetime.now(UTC)
+    repository = MonitorRepository()
+    with unit_of_work(context.session_factory, operator=True) as session:
+        repository.reclaim(session, now - timedelta(minutes=15))
+    enqueued = 0
+    for workspace in context.workspaces.list_workspaces():
+        if workspace.status.value != "active":
+            continue
+        with unit_of_work(context.session_factory, workspace_id=workspace.id) as session:
+            schedule = repository.ensure_schedule(session, workspace.id, now)
+            due = schedule.next_due_at
+            if not schedule.enabled or (due is not None and due > now):
+                continue
+            slot = monitoring_slot(now, schedule.timezone, schedule.interval_seconds)
+            run_id = repository.enqueue(session, workspace.id, slot, now)
+            repository.set_next_due(
+                session, workspace.id, slot + timedelta(seconds=schedule.interval_seconds)
+            )
+            if run_id is not None:
+                enqueued += 1
+    return enqueued
+
+
+def monitor_once(context: AppContext) -> bool:
+    from engineering_agent.persistence.repositories.monitoring import MonitorRepository
+
+    repository = MonitorRepository()
+    with unit_of_work(context.session_factory, operator=True) as session:
+        run_id = repository.claim(session)
+        workspace_id = repository.run_workspace(session, run_id) if run_id else None
+    if run_id is None or workspace_id is None:
+        return False
+    execute_monitor_run(context, workspace_id, run_id)
+    return True
+
+
+def execute_monitor_run(context: AppContext, workspace_id: UUID, run_id: UUID) -> None:
+    from engineering_agent.application.monitoring import apply_incidents, gather, record_findings
+    from engineering_agent.persistence.repositories.monitoring import MonitorRepository
+
+    workspace = context.workspaces.get(workspace_id)
+    repository = MonitorRepository()
+    now = datetime.now(UTC)
+    with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
+        schedule = repository.ensure_schedule(session, workspace_id, now)
+        previous = repository.previous_findings(session, workspace_id)
+    metrics, logs, errors, _notices = _observability(context, workspace_id)
+    projects = schedule.sentry_projects or _sentry_project_names(context, workspace_id)
+
+    def analyze(group: list[Any], evidence_ids: set[UUID]) -> IncidentReport | None:
+        return _monitor_analysis(context, workspace_id, group, evidence_ids)
+
+    try:
+        findings, grafana_error, graylog_error, sentry_error = gather(
+            schedule,
+            metrics=metrics,
+            logs=logs,
+            errors=errors,
+            projects=projects,
+            previous_rows=previous,
+            now=now,
+        )
+        with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
+            finding_ids = record_findings(session, repository, workspace_id, run_id, findings)
+            summary = apply_incidents(
+                session,
+                repository,
+                workspace_id=workspace_id,
+                workspace_name=workspace.name,
+                run_id=run_id,
+                schedule=schedule,
+                findings=findings,
+                finding_ids=finding_ids,
+                now=now,
+                analyze=analyze,
+            )
+            repository.finish_run(
+                session,
+                workspace_id,
+                run_id,
+                status="done",
+                summary=summary,
+                grafana_error=grafana_error,
+                graylog_error=graylog_error,
+                sentry_error=sentry_error,
+            )
+    except Exception as exc:
+        _fail_monitor_run(context, workspace_id, run_id, type(exc).__name__)
+
+
+def _fail_monitor_run(context: AppContext, workspace_id: UUID, run_id: UUID, error_class: str) -> None:
+    from engineering_agent.persistence.repositories.monitoring import MonitorRepository
+
+    repository = MonitorRepository()
+    now = datetime.now(UTC)
+    with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
+        attempts = repository.attempts(session, workspace_id, run_id)
+        retry = attempts < MAX_ATTEMPTS
+        repository.finish_run(
+            session,
+            workspace_id,
+            run_id,
+            status="queued" if retry else "failed",
+            summary=error_class,
+            grafana_error=error_class,
+            graylog_error="",
+            sentry_error="",
+            available_at=now + timedelta(seconds=30 * attempts) if retry else None,
+        )
+
+
+def _monitor_analysis(
+    context: AppContext,
+    workspace_id: UUID,
+    findings: list[Any],
+    evidence_ids: set[UUID],
+) -> IncidentReport | None:
+    try:
+        model = assigned_model(context, workspace_id, Role.devops)
+    except NotFound:
+        return None
+    lines = [f"{item.source} {item.service} {item.summary}" for item in findings]
+    cited = ", ".join(str(item) for item in evidence_ids)
+    result = build_llm(context, workspace_id, model).complete(
+        model=model,
+        messages=[
+            Message(
+                role="user",
+                content=(
+                    "Write an incident report from these monitoring findings. "
+                    "Confirmed findings must cite only these evidence ids: "
+                    f"{cited}. Do not invent metrics or log lines. "
+                    "Put uncertain causes in hypotheses.\n" + "\n".join(lines)
+                ),
+            )
+        ],
+        tools=[],
+        response_model=IncidentReport,
+        timeout_s=120,
+    )
+    if not result.parsed:
+        return None
+    try:
+        report = IncidentReport.model_validate(result.parsed)
+        validate_incident_evidence(report, evidence_ids)
+    except (PolicyError, ValueError):
+        return None
+    return report
+
+
+def _sentry_project_names(context: AppContext, workspace_id: UUID) -> list[str]:
+    with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
+        raw = session.execute(
+            text(
+                """
+                SELECT settings FROM integrations
+                WHERE workspace_id = :workspace_id AND kind = 'sentry' AND status = 'active'
+                """
+            ),
+            {"workspace_id": workspace_id},
+        ).scalar_one_or_none()
+    return [str(item) for item in _string_list(_settings(raw).get("projects"))]
+
+
+def manual_monitor(context: AppContext, workspace_id: UUID) -> dict[str, object]:
+    from engineering_agent.application.monitoring import MonitorService
+
+    service = MonitorService(
+        context.session_factory,
+        lambda: context.workspaces.get(workspace_id),
+        lambda wid, rid: execute_monitor_run(context, wid, rid),
+    )
+    return service.run()
+
+
+def _start_monitor(context: AppContext) -> Any:
+    import threading
+    import time
+
+    import structlog
+
+    from engineering_agent.application.monitoring import MonitorService
+
+    log = structlog.get_logger(__name__)
+
+    def loop() -> None:
+        while True:
+            try:
+                monitor_tick(context)
+                while monitor_once(context):
+                    pass
+            except Exception as exc:
+                log.warning("monitor_cycle_failed", error=type(exc).__name__)
+            time.sleep(60)
+
+    threading.Thread(target=loop, name="monitor", daemon=True).start()
+
+    def active() -> WorkspaceView:
+        raw = read_active_workspace(context.settings.paths.active_workspace_file)
+        if raw is None:
+            raise NotFound("no active workspace")
+        return context.workspaces.require_active(UUID(raw))
+
+    return MonitorService(
+        context.session_factory,
+        active,
+        lambda workspace_id, run_id: execute_monitor_run(context, workspace_id, run_id),
+    )
 
 
 def build_chat(

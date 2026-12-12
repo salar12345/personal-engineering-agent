@@ -28,6 +28,7 @@ Copy `config/example.toml` to `$XDG_CONFIG_HOME/engineering-agent/config.toml` i
 | 7 Comments | Done | Comment tool bound to the task, gated by approval |
 | 8 Worktrees | Done | Allowlisted commands, patches, push refusal |
 | 9 Hardening | Done | Payload retention, audit purge, backup notes |
+| Monitoring | Done | Hourly Grafana, Graylog, and Sentry checks, deduped incidents, local report |
 
 The useful review workflow is: raise the workspace ceiling only when you want writes, assign a model, put the repository on the allowlist, and run a reviewer task. Publishing a comment still waits for an approval record whose summary is the exact body.
 

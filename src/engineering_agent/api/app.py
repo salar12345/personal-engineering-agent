@@ -23,7 +23,24 @@ from engineering_agent.core.errors import (
 CHAT_PAGE = Path(__file__).with_name("chat.html").read_text(encoding="utf-8")
 GIT_PAGE = Path(__file__).with_name("git.html").read_text(encoding="utf-8")
 TEAMS_PAGE = Path(__file__).with_name("teams.html").read_text(encoding="utf-8")
+MONITOR_PAGE = Path(__file__).with_name("monitor.html").read_text(encoding="utf-8")
 COOKIE = "engineering_agent"
+
+
+class MonitorPort(Protocol):
+    def get_schedule(self) -> dict[str, object]: ...
+
+    def put_schedule(self, payload: dict[str, object]) -> dict[str, object]: ...
+
+    def run(self) -> dict[str, object]: ...
+
+    def runs(self) -> list[dict[str, object]]: ...
+
+    def incidents(self) -> list[dict[str, object]]: ...
+
+    def incident(self, incident_id: str) -> dict[str, object]: ...
+
+    def set_status(self, incident_id: str, status: str) -> dict[str, object]: ...
 
 
 class ChatPort(Protocol):
@@ -40,6 +57,7 @@ class Runtime:
     chat: ChatPort | None = None
     finish_git: Callable[[str], dict[str, object]] | None = None
     teams_status: Callable[[], dict[str, object]] | None = None
+    monitor: MonitorPort | None = None
 
 
 class ChatIn(BaseModel):
@@ -55,6 +73,25 @@ class DecisionIn(BaseModel):
 
 class GitCodeIn(BaseModel):
     otp: str
+
+
+class MonitorScheduleIn(BaseModel):
+    enabled: bool | None = None
+    interval_seconds: int | None = None
+    timezone: str | None = None
+    grafana_enabled: bool | None = None
+    graylog_enabled: bool | None = None
+    sentry_enabled: bool | None = None
+    notify_summary: bool | None = None
+    notify_min_severity: str | None = None
+    services: list[dict[str, object]] | None = None
+    sentry_projects: list[str] | None = None
+    sentry_project_cap: int | None = None
+    thresholds: dict[str, float] | None = None
+
+
+class IncidentStatusIn(BaseModel):
+    status: str
 
 
 def create_app(runtime: Runtime) -> FastAPI:
@@ -103,6 +140,72 @@ def create_app(runtime: Runtime) -> FastAPI:
         response = HTMLResponse(TEAMS_PAGE)
         response.set_cookie(COOKIE, runtime.token, httponly=True, samesite="strict", path="/")
         return response
+
+    @app.get("/monitor", response_class=HTMLResponse)
+    def monitor_page() -> HTMLResponse:
+        response = HTMLResponse(MONITOR_PAGE)
+        response.set_cookie(COOKIE, runtime.token, httponly=True, samesite="strict", path="/")
+        return response
+
+    def monitor_api() -> MonitorPort:
+        if runtime.monitor is None:
+            raise HTTPException(status_code=503, detail="monitoring is not ready")
+        return runtime.monitor
+
+    @app.get("/v1/monitoring")
+    def monitoring_schedule(_: None = Depends(require_token)) -> dict[str, object]:
+        try:
+            return monitor_api().get_schedule()
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.put("/v1/monitoring")
+    def monitoring_update(
+        body: MonitorScheduleIn, _: None = Depends(require_token)
+    ) -> dict[str, object]:
+        try:
+            return monitor_api().put_schedule(body.model_dump(exclude_none=True))
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.post("/v1/monitoring/run")
+    def monitoring_run(_: None = Depends(require_token)) -> dict[str, object]:
+        try:
+            return monitor_api().run()
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.get("/v1/monitoring/runs")
+    def monitoring_runs(_: None = Depends(require_token)) -> list[dict[str, object]]:
+        try:
+            return monitor_api().runs()
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.get("/v1/monitoring/incidents")
+    def monitoring_incidents(_: None = Depends(require_token)) -> list[dict[str, object]]:
+        try:
+            return monitor_api().incidents()
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.get("/v1/monitoring/incidents/{incident_id}")
+    def monitoring_incident(
+        incident_id: str, _: None = Depends(require_token)
+    ) -> dict[str, object]:
+        try:
+            return monitor_api().incident(incident_id)
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.post("/v1/monitoring/incidents/{incident_id}/status")
+    def monitoring_status(
+        incident_id: str, body: IncidentStatusIn, _: None = Depends(require_token)
+    ) -> dict[str, object]:
+        try:
+            return monitor_api().set_status(incident_id, body.status)
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
 
     @app.get("/v1/teams")
     def teams(_: None = Depends(require_token)) -> dict[str, object]:

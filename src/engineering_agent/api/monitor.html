@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Monitor</title>
+  <style>
+    :root { color-scheme: light; --ink: #1c1915; --muted: #6d645b; --line: #e4dcd2; --paper: #f7f3ee; --card: #fffdf9; --accent: #9a3d1a; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "Segoe UI", "Helvetica Neue", sans-serif; background: var(--paper); color: var(--ink); }
+    main { max-width: 760px; margin: 0 auto; padding: 28px 20px 48px; }
+    h1 { margin: 0 0 8px; font-family: Palatino, "Palatino Linotype", serif; font-size: 32px; }
+    a { color: var(--accent); }
+    .muted { color: var(--muted); }
+    button, .card { border: 1px solid var(--line); background: var(--card); border-radius: 16px; }
+    button { color: var(--ink); padding: 8px 14px; cursor: pointer; }
+    article { margin: 12px 0; padding: 14px 16px; }
+    h2 { margin: 22px 0 8px; font-size: 18px; }
+    pre { white-space: pre-wrap; font-family: inherit; }
+  </style>
+</head>
+<body>
+  <main>
+    <p><a href="/">Chat</a></p>
+    <h1>Monitoring</h1>
+    <p class="muted" id="schedule">Loading the schedule.</p>
+    <p><button id="run" type="button">Run now</button></p>
+    <h2>Incidents</h2>
+    <div id="incidents"></div>
+    <h2>Runs</h2>
+    <div id="runs"></div>
+    <h2>Report</h2>
+    <pre id="report" class="muted">Select an incident.</pre>
+  </main>
+  <script>
+    const schedule = document.querySelector("#schedule");
+    const incidents = document.querySelector("#incidents");
+    const runs = document.querySelector("#runs");
+    const report = document.querySelector("#report");
+    async function load() {
+      const current = await fetch("/v1/monitoring").then((response) => response.json());
+      schedule.textContent = current.enabled
+        ? "Checking every " + current.interval_seconds + " seconds (" + current.timezone + ")."
+        : "Monitoring is off for this workspace.";
+      const found = await fetch("/v1/monitoring/incidents").then((response) => response.json());
+      incidents.replaceChildren();
+      for (const item of found) {
+        const card = document.createElement("article");
+        card.className = "card";
+        const title = document.createElement("strong");
+        title.textContent = item.severity + " " + item.status + " " + (item.service || "");
+        const text = document.createElement("p");
+        text.textContent = item.title || "";
+        const open = document.createElement("button");
+        open.type = "button";
+        open.textContent = "Open report";
+        open.addEventListener("click", async () => {
+          const detail = await fetch("/v1/monitoring/incidents/" + item.id).then((response) => response.json());
+          report.textContent = detail.report || detail.title || "";
+        });
+        card.append(title, text, open);
+        incidents.append(card);
+      }
+      const history = await fetch("/v1/monitoring/runs").then((response) => response.json());
+      runs.replaceChildren();
+      for (const item of history) {
+        const card = document.createElement("article");
+        card.className = "card";
+        card.textContent = item.status + " " + (item.summary || "");
+        runs.append(card);
+      }
+    }
+    document.querySelector("#run").addEventListener("click", async () => {
+      await fetch("/v1/monitoring/run", { method: "POST" });
+      await load();
+    });
+    load();
+  </script>
+</body>
+</html>
