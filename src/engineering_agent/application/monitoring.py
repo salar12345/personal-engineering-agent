@@ -18,12 +18,16 @@ from engineering_agent.domain.monitoring import (
     ObservedFinding,
     ScheduleView,
     correlate,
+    describe_incident,
+    graylog_scopes,
     group_fingerprint,
+    incident_summary,
     log_findings,
     metric_finding,
     plan_incident_changes,
     render_report,
     sentry_findings,
+    sentry_owners,
 )
 from engineering_agent.domain.reports import IncidentReport
 from engineering_agent.integrations.grafana.port import MetricsSource
@@ -131,12 +135,26 @@ def collect_graylog(
 ) -> tuple[list[ObservedFinding], str]:
     if source is None or not schedule.graylog_enabled:
         return [], ""
-    try:
-        patterns = source.patterns(query=LOG_QUERY, start=start, end=end)
-    except EngineeringAgentError as exc:
-        return [], type(exc).__name__
-    pairs = [(pattern.message, pattern.count) for pattern in patterns]
-    return log_findings(pairs, previous, _services(schedule), schedule.thresholds), ""
+    scopes = graylog_scopes(schedule.services)
+    if not scopes:
+        try:
+            patterns = source.patterns(query=LOG_QUERY, start=start, end=end)
+        except EngineeringAgentError as exc:
+            return [], type(exc).__name__
+        pairs = [(pattern.message, pattern.count) for pattern in patterns]
+        return log_findings(pairs, previous, _services(schedule), schedule.thresholds), ""
+    findings: list[ObservedFinding] = []
+    failures: list[str] = []
+    for service, streams in scopes:
+        try:
+            patterns = source.patterns(query=LOG_QUERY, start=start, end=end, streams=streams)
+        except EngineeringAgentError as exc:
+            failures.append(type(exc).__name__)
+            continue
+        pairs = [(pattern.message, pattern.count) for pattern in patterns]
+        for found in log_findings(pairs, previous, [service], schedule.thresholds):
+            findings.append(found.model_copy(update={"service": service}))
+    return findings, failures[0] if failures else ""
 
 
 def collect_sentry(
@@ -149,21 +167,32 @@ def collect_sentry(
         return [], ""
     cap = max(1, schedule.sentry_project_cap)
     chosen = projects[:cap]
+    owner = sentry_owners(schedule.services)
     findings: list[ObservedFinding] = []
     failures: list[str] = []
     queries = (
         ("new", "is:unresolved firstSeen:-1h"),
         ("regressed", "is:regressed"),
+        ("unresolved", "is:unresolved lastSeen:-1h"),
     )
+    regressed_supported = True
     for project in chosen:
         for kind, query in queries:
+            if kind == "regressed" and not regressed_supported:
+                continue
             try:
                 issues = source.list_issues(project, query)
             except EngineeringAgentError as exc:
+                if kind == "regressed" and "HTTP 400" in str(exc):
+                    # Older self-hosted Sentry has no is:regressed search.
+                    regressed_supported = False
+                    continue
                 failures.append(type(exc).__name__)
                 continue
+            service = owner.get(project, project)
             packed = [
-                (issue.id, issue.title, issue.count, issue.last_seen, project) for issue in issues[:30]
+                (issue.id, issue.title, issue.count, issue.last_seen, service)
+                for issue in issues[:30]
             ]
             findings.extend(
                 sentry_findings(packed, previous, kind=kind, thresholds=schedule.thresholds)
@@ -171,7 +200,9 @@ def collect_sentry(
     return findings, failures[0] if failures else ""
 
 
-def _previous(rows: list[dict[str, Any]]) -> tuple[dict[str, float], dict[str, int], dict[str, tuple[int, str]]]:
+def _previous(
+    rows: list[dict[str, Any]],
+) -> tuple[dict[str, float], dict[str, int], dict[str, tuple[int, str]]]:
     metrics: dict[str, float] = {}
     logs: dict[str, int] = {}
     issues: dict[str, tuple[int, str]] = {}
@@ -256,7 +287,13 @@ def apply_incidents(
     finding_ids: dict[str, UUID],
     now: datetime,
     analyze: Analyzer | None,
+    previous_rows: list[dict[str, Any]] | None = None,
+    history_rows: list[dict[str, Any]] | None = None,
 ) -> str:
+    """previous_rows and history_rows only shape the wording of descriptions and reports.
+
+    They never change detection, severity, or the incident lifecycle.
+    """
     since = now - timedelta(seconds=86400)
     known_rows = repository.known_incidents(session, workspace_id, since)
     known = [
@@ -292,14 +329,28 @@ def apply_incidents(
             for item in group
             if f"{item.source}:{item.signature}" in finding_ids
         ]
-        if analyze is not None and change.action.value in {"open", "reopen", "escalate"} and evidence_ids:
+        if (
+            analyze is not None
+            and change.action.value in {"open", "reopen", "escalate"}
+            and evidence_ids
+        ):
             report = analyze(group, set(evidence_ids))
             if report is not None:
                 hypothesis = report.hypotheses[0].statement if report.hypotheses else hypothesis
                 actions = report.next_steps or actions
-                confidence = report.hypotheses[0].confidence.value if report.hypotheses else "Medium"
+                confidence = (
+                    report.hypotheses[0].confidence.value if report.hypotheses else "Medium"
+                )
         resolved_at = now if status == "resolved" else None
-        description = change.title or (str(existing["title"]) if existing else "")
+        description = (
+            redact_text(describe_incident(group, change.service, previous_rows, history_rows))
+            if group
+            else ""
+        )
+        if not description:
+            description = (
+                str(existing["description"] or existing["title"]) if existing else change.title
+            )
         if existing is None or (
             str(existing["status"]) == "resolved" and change.action.value == "open"
         ):
@@ -310,7 +361,7 @@ def apply_incidents(
                     "fingerprint": change.fingerprint,
                     "service": change.service,
                     "severity": change.severity.value,
-                    "title": change.title or description,
+                    "title": redact_text(change.title or description.split("\n", 1)[0]),
                     "description": description,
                     "status": status,
                     "now": now,
@@ -327,11 +378,13 @@ def apply_incidents(
                     "id": incident_id,
                     "status": status,
                     "severity": change.severity.value,
-                    "title": change.title or str(existing["title"]),
+                    "title": redact_text(change.title) or str(existing["title"]),
                     "service": change.service or str(existing["service"]),
                     "now": now,
                     "resolved_at": resolved_at,
-                    "hypothesis": hypothesis if change.action.value != "resolve" else str(existing["hypothesis"]),
+                    "hypothesis": hypothesis
+                    if change.action.value != "resolve"
+                    else str(existing["hypothesis"]),
                     "actions": json.dumps(actions),
                     "description": description or str(existing["title"]),
                 },
@@ -355,15 +408,25 @@ def apply_incidents(
             status=status,
             first_detected=str(first),
             last_updated=now.isoformat(),
-            summary=change.title or description or "Incident updated.",
+            summary=(
+                incident_summary(group, change.service, previous_rows, history_rows)
+                if group
+                else change.title or "Incident updated."
+            ),
             findings=group,
             hypothesis=hypothesis,
             actions=actions,
             confidence=confidence,
+            previous_rows=previous_rows,
+            history_rows=history_rows,
         )
         if change.action.value != "update":
             repository.add_report(
-                session, workspace_id, run_id=run_id, incident_id=incident_id, body=body
+                session,
+                workspace_id,
+                run_id=run_id,
+                incident_id=incident_id,
+                body=redact_text(body),
             )
         if change.notify:
             reason = change.action.value
@@ -377,7 +440,15 @@ def apply_incidents(
             workspace_id,
             run_id=run_id,
             incident_id=None,
-            body="# Monitoring summary\n\nNo new or changed incident in this interval.\n",
+            body=(
+                "# Monitoring summary\n\nNo new or changed incident in this interval.\n"
+                + (
+                    "\nNo new Graylog error patterns were detected.\n"
+                    if schedule.graylog_enabled
+                    and not any(item.source == "graylog" for item in findings)
+                    else ""
+                )
+            ),
         )
     if not summaries:
         return "No incident change."
@@ -398,10 +469,12 @@ class MonitorService:
         factory: Any,
         active: Callable[[], Any],
         execute: Callable[[UUID, UUID], None],
+        monitored: Callable[[UUID], list[str]] | None = None,
     ) -> None:
         self._factory = factory
         self._active = active
         self._execute = execute
+        self._monitored = monitored
         self._repository = MonitorRepository()
 
     def get_schedule(self) -> dict[str, object]:
@@ -410,7 +483,9 @@ class MonitorService:
 
         with unit_of_work(self._factory, workspace_id=workspace.id) as session:
             schedule = self._repository.ensure_schedule(session, workspace.id, datetime.now(UTC))
-        return _schedule_dict(schedule)
+        shown = _schedule_dict(schedule)
+        shown["monitored_services"] = self._monitored(workspace.id) if self._monitored else []
+        return shown
 
     def put_schedule(self, payload: dict[str, object]) -> dict[str, object]:
         from engineering_agent.core.errors import InvalidRequest
@@ -491,6 +566,14 @@ class MonitorService:
             rows = self._repository.list_incidents(session, workspace.id)
         return [_public_row(row) for row in rows]
 
+    def reports(self, service: str | None = None) -> list[dict[str, object]]:
+        from engineering_agent.persistence.session import unit_of_work
+
+        workspace = self._active()
+        with unit_of_work(self._factory, workspace_id=workspace.id) as session:
+            rows = self._repository.list_reports(session, workspace.id, service=service)
+        return [_public_row(row) for row in rows]
+
     def incident(self, incident_id: str) -> dict[str, object]:
         from engineering_agent.core.errors import NotFound
         from engineering_agent.persistence.session import unit_of_work
@@ -500,6 +583,52 @@ class MonitorService:
             detail = self._repository.incident_detail(session, workspace.id, UUID(incident_id))
         if detail is None:
             raise NotFound("incident was not found")
+        return _public_row(detail)
+
+    def set_task(self, incident_id: str, payload: dict[str, object]) -> dict[str, object]:
+        """Record who the incident's task went to. Nothing is sent outside this app."""
+        from engineering_agent.core.errors import InvalidRequest, NotFound
+        from engineering_agent.domain.monitoring import clean_task
+        from engineering_agent.persistence.session import unit_of_work
+
+        cleaned = clean_task(
+            str(payload.get("status") or ""),
+            str(payload.get("assignee") or ""),
+            str(payload.get("ref") or ""),
+            str(payload.get("note") or ""),
+        )
+        if isinstance(cleaned, str):
+            raise InvalidRequest(cleaned)
+        status, assignee, ref, note = cleaned
+        workspace = self._active()
+        now = datetime.now(UTC)
+        with unit_of_work(self._factory, workspace_id=workspace.id) as session:
+            updated = self._repository.set_task(
+                session,
+                workspace.id,
+                UUID(incident_id),
+                task_status=status,
+                assignee=assignee,
+                task_ref=ref,
+                task_note=note,
+                handed_off_at=now if status == "handed_off" else None,
+            )
+            if not updated:
+                raise NotFound("incident was not found")
+            detail = self._repository.incident_detail(session, workspace.id, UUID(incident_id))
+            if detail is None:
+                raise NotFound("incident was not found")
+            label = {"open": "task reopened", "dismissed": "task dismissed"}.get(
+                status, f"task handed to {assignee}" + (f" ({ref})" if ref else "")
+            )
+            self._repository.add_event(
+                session,
+                workspace.id,
+                UUID(incident_id),
+                status=str(detail["status"]),
+                severity=str(detail["severity"]),
+                note=label[:200],
+            )
         return _public_row(detail)
 
     def set_status(self, incident_id: str, status: str) -> dict[str, object]:

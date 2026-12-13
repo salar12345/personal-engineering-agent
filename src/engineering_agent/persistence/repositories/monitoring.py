@@ -275,6 +275,30 @@ class MonitorRepository:
         )
         return [dict(row) for row in rows]
 
+    def recent_graylog_findings(
+        self, session: Session, workspace_id: UUID, since: datetime
+    ) -> list[dict[str, Any]]:
+        """Graylog findings from earlier checks, used only to word reports."""
+        bind_scope(session, workspace_id=workspace_id)
+        rows = (
+            session.execute(
+                text(
+                    """
+                    SELECT source, service, detail, created_at
+                    FROM monitoring_findings
+                    WHERE workspace_id = :workspace_id AND source = 'graylog'
+                      AND created_at >= :since AND detail <> ''
+                    ORDER BY created_at DESC
+                    LIMIT 2000
+                    """
+                ),
+                {"workspace_id": workspace_id, "since": since},
+            )
+            .mappings()
+            .all()
+        )
+        return [dict(row) for row in rows]
+
     def add_finding(
         self,
         session: Session,
@@ -321,13 +345,15 @@ class MonitorRepository:
         )
         return finding_id
 
-    def known_incidents(self, session: Session, workspace_id: UUID, since: datetime) -> list[dict[str, Any]]:
+    def known_incidents(
+        self, session: Session, workspace_id: UUID, since: datetime
+    ) -> list[dict[str, Any]]:
         bind_scope(session, workspace_id=workspace_id)
         rows = (
             session.execute(
                 text(
                     """
-                    SELECT id, fingerprint, status, severity, service, title,
+                    SELECT id, fingerprint, status, severity, service, title, description,
                            last_detected_at, resolved_at, first_detected_at, hypothesis, actions
                     FROM incidents
                     WHERE workspace_id = :workspace_id
@@ -481,7 +507,9 @@ class MonitorRepository:
         ).scalar_one_or_none()
         return inserted is not None
 
-    def list_runs(self, session: Session, workspace_id: UUID, limit: int = 20) -> list[dict[str, Any]]:
+    def list_runs(
+        self, session: Session, workspace_id: UUID, limit: int = 20
+    ) -> list[dict[str, Any]]:
         bind_scope(session, workspace_id=workspace_id)
         rows = (
             session.execute(
@@ -502,14 +530,16 @@ class MonitorRepository:
         )
         return [dict(row) for row in rows]
 
-    def list_incidents(self, session: Session, workspace_id: UUID, limit: int = 50) -> list[dict[str, Any]]:
+    def list_incidents(
+        self, session: Session, workspace_id: UUID, limit: int = 50
+    ) -> list[dict[str, Any]]:
         bind_scope(session, workspace_id=workspace_id)
         rows = (
             session.execute(
                 text(
                     """
-                    SELECT id, fingerprint, service, severity, title, status,
-                           first_detected_at, last_detected_at, hypothesis
+                    SELECT id, fingerprint, service, severity, title, description, status,
+                           first_detected_at, last_detected_at, hypothesis, task_status, assignee, task_ref, task_note, handed_off_at
                     FROM incidents
                     WHERE workspace_id = :workspace_id
                     ORDER BY last_detected_at DESC
@@ -523,14 +553,52 @@ class MonitorRepository:
         )
         return [dict(row) for row in rows]
 
-    def incident_detail(self, session: Session, workspace_id: UUID, incident_id: UUID) -> dict[str, Any] | None:
+    def list_reports(
+        self,
+        session: Session,
+        workspace_id: UUID,
+        *,
+        service: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        bind_scope(session, workspace_id=workspace_id)
+        rows = (
+            session.execute(
+                text(
+                    """
+                    SELECT r.id, r.run_id, r.incident_id, r.body, r.created_at,
+                           COALESCE(i.service, '') AS service,
+                           COALESCE(i.severity, '') AS severity,
+                           COALESCE(i.status, '') AS status,
+                           COALESCE(i.title, 'Monitoring summary') AS title,
+                           COALESCE(i.task_status, '') AS task_status,
+                           COALESCE(i.assignee, '') AS assignee,
+                           COALESCE(i.task_ref, '') AS task_ref
+                    FROM monitoring_reports r
+                    LEFT JOIN incidents i ON i.id = r.incident_id
+                    WHERE r.workspace_id = :workspace_id
+                      AND (CAST(:service AS text) IS NULL OR COALESCE(i.service, '') = :service)
+                    ORDER BY r.created_at DESC
+                    LIMIT :limit
+                    """
+                ),
+                {"workspace_id": workspace_id, "service": service, "limit": limit},
+            )
+            .mappings()
+            .all()
+        )
+        return [dict(row) for row in rows]
+
+    def incident_detail(
+        self, session: Session, workspace_id: UUID, incident_id: UUID
+    ) -> dict[str, Any] | None:
         bind_scope(session, workspace_id=workspace_id)
         row = (
             session.execute(
                 text(
                     """
                     SELECT id, fingerprint, service, severity, title, description, status,
-                           first_detected_at, last_detected_at, resolved_at, hypothesis, actions
+                           first_detected_at, last_detected_at, resolved_at, hypothesis, actions, task_status, assignee, task_ref, task_note, handed_off_at
                     FROM incidents
                     WHERE workspace_id = :workspace_id AND id = :incident_id
                     """
@@ -588,6 +656,40 @@ class MonitorRepository:
         if value is None:
             return None
         return UUID(str(value))
+
+    def set_task(
+        self,
+        session: Session,
+        workspace_id: UUID,
+        incident_id: UUID,
+        *,
+        task_status: str,
+        assignee: str,
+        task_ref: str,
+        task_note: str,
+        handed_off_at: datetime | None,
+    ) -> bool:
+        bind_scope(session, workspace_id=workspace_id)
+        result = session.execute(
+            text(
+                """
+                UPDATE incidents
+                SET task_status = :task_status, assignee = :assignee, task_ref = :task_ref,
+                    task_note = :task_note, handed_off_at = :handed_off_at
+                WHERE workspace_id = :workspace_id AND id = :incident_id
+                """
+            ),
+            {
+                "workspace_id": workspace_id,
+                "incident_id": incident_id,
+                "task_status": task_status,
+                "assignee": assignee,
+                "task_ref": task_ref,
+                "task_note": task_note,
+                "handed_off_at": handed_off_at,
+            },
+        )
+        return bool(getattr(result, "rowcount", 0))
 
     def set_status(
         self,

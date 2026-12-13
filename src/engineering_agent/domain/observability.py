@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 from pydantic import BaseModel, Field
@@ -85,3 +86,21 @@ class ErrorEvent(BaseModel):
 class ReleaseStat(BaseModel):
     version: str
     issue_count: int = 0
+
+
+_VARIABLE_PARTS = (
+    (r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<uuid>"),
+    (r"\b(?:0x)?[0-9a-f]{12,}\b", "<hex>"),
+    (r"\d+", "#"),
+)
+
+
+_SYSLOG_HEAD = re.compile(r"^[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\S+\s+")
+
+
+def log_pattern_key(message: str) -> str:
+    """Group log lines that differ only by numbers, ids, timestamps, or the host that wrote them."""
+    text = " ".join(_SYSLOG_HEAD.sub("", message.strip(), count=1).casefold().split())
+    for pattern, replacement in _VARIABLE_PARTS:
+        text = re.sub(pattern, replacement, text)
+    return text[:300]

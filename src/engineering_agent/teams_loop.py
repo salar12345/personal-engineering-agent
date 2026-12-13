@@ -97,17 +97,30 @@ def start_teams(
     save_secret: Callable[[str], None],
     answer: Callable[[str], str],
     state_path: Path,
-) -> Callable[[], dict[str, object]]:
+) -> tuple[Callable[[], dict[str, object]], Callable[[bool], dict[str, object]]]:
+    watching = read_watch_enabled(state_path)
     status: dict[str, object] = {
         "connected": False,
+        "watching": watching,
         "user_code": "",
         "verification_uri": "https://login.microsoft.com/device",
-        "detail": "Starting Microsoft sign-in.",
+        "detail": "Teams watcher is off." if not watching else "Starting Microsoft sign-in.",
     }
     lock = threading.Lock()
 
     def snapshot() -> dict[str, object]:
         with lock:
+            return dict(status)
+
+    def set_watching(enabled: bool) -> dict[str, object]:
+        write_watch_enabled(state_path, enabled)
+        with lock:
+            status["watching"] = enabled
+            status["user_code"] = ""
+            if not enabled:
+                status["detail"] = "Teams watcher is off."
+            elif status["detail"] == "Teams watcher is off.":
+                status["detail"] = "Teams watcher is on. The next check starts shortly."
             return dict(status)
 
     def progress(detail: str) -> None:
@@ -120,7 +133,32 @@ def start_teams(
         name="teams-watch",
         daemon=True,
     ).start()
-    return snapshot
+    return snapshot, set_watching
+
+
+def watch_flag_path(state_path: Path) -> Path:
+    return state_path.with_name("teams-watch.json")
+
+
+def read_watch_enabled(state_path: Path) -> bool:
+    path = watch_flag_path(state_path)
+    if not path.exists():
+        return True
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return True
+    if isinstance(loaded, dict):
+        return bool(loaded.get("enabled", True))
+    return True
+
+
+def write_watch_enabled(state_path: Path, enabled: bool) -> None:
+    path = watch_flag_path(state_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"enabled": enabled}), encoding="utf-8")
+    temporary.replace(path)
 
 
 def run_cycle(
@@ -155,6 +193,15 @@ def _loop(
     progress: Callable[[str], None],
 ) -> None:
     while True:
+        if not read_watch_enabled(state_path):
+            with lock:
+                status["watching"] = False
+                status["user_code"] = ""
+                status["detail"] = "Teams watcher is off."
+            time.sleep(2)
+            continue
+        with lock:
+            status["watching"] = True
         try:
             raw = load_secret()
             if not raw:
@@ -163,7 +210,7 @@ def _loop(
                     status["connected"] = True
                     status["user_code"] = ""
                     status["detail"] = detail
-                time.sleep(20)
+                _pause(state_path, 20)
                 continue
             tokens = tokens_from_json(raw)
             client = TeamsClient(tokens, client_id=PUBLIC_CLIENT)
@@ -201,7 +248,15 @@ def _loop(
             log.warning("teams_cycle_failed", error=type(exc).__name__)
             with lock:
                 status["detail"] = "Teams check failed. It will try again."
-        time.sleep(20)
+        _pause(state_path, 20)
+
+
+def _pause(state_path: Path, seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not read_watch_enabled(state_path):
+            return
+        time.sleep(1)
 
 
 def _colleague_request(name: str, text: str, history: object) -> str:

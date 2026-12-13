@@ -17,6 +17,7 @@ class LogSource(Protocol):
         end: datetime,
         service: str | None = None,
         allow_wide: bool = False,
+        streams: tuple[str, ...] = (),
     ) -> list[LogEvent]: ...
 
     def patterns(
@@ -26,4 +27,5 @@ class LogSource(Protocol):
         start: datetime,
         end: datetime,
         allow_wide: bool = False,
+        streams: tuple[str, ...] = (),
     ) -> list[LogPattern]: ...

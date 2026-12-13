@@ -18,11 +18,29 @@ Read dashboards, dashboard JSON, annotations, and templated Prometheus queries t
 
 ## Graylog
 
-`Authorization: Bearer` or HTTP basic auth, plus `X-Requested-By: engineering-agent`. Searches use `POST /api/views/search/sync`, cap the range at 24 hours unless the task binding sets `allow_wide_logs`, return at most 200 messages, and truncate each message to 2 KB after redaction. `patterns()` keeps the 20 most common messages.
+`Authorization: Bearer` or HTTP basic auth, plus `X-Requested-By: engineering-agent`. Searches use `POST /api/views/search/sync`, cap the range at 24 hours unless the task binding sets `allow_wide_logs`, return at most 200 messages, and truncate each message to 2 KB after redaction. `patterns()` groups messages that differ only by numbers, ids, or hex values and keeps the 20 most common groups. A search can be limited to streams, named by id or title.
 
 ## Sentry
 
 Bearer token against `https://sentry.io` or a self-hosted base URL. Projects outside the allowlist are not requested. The client lists issues, the latest event's frames, and releases. It does not resolve, ignore, assign, or delete.
+
+## What monitoring checks
+
+`sentry_projects` in the monitoring schedule takes project slugs and `platform:<name>` entries. `platform:python` expands, at each run, to every allowlisted project whose Sentry platform is `python` or `python-*`. `sentry_project_cap` (at most 50) limits the total. Each project is searched for issues first seen in the last hour, regressed issues (skipped when the server rejects `is:regressed`), and unresolved issues seen in the last hour that grew.
+
+A `services` entry with `graylog_streams` is searched in those streams only, and its findings carry that service name. A `services` entry may also list `sentry_projects`; issues from those projects are filed under the service name instead of the project slug, so one service collects its Sentry and Graylog incidents together. The `/monitor` page shows one tab per service with its open incidents and its reports (`GET /v1/monitoring/reports?service=`).
+
+Incident descriptions and generated reports present Graylog findings in a fixed developer format (`domain/graylog_report.py`): one numbered section per distinct error pattern with severity, occurrences, component, message, additional context, status, and the sample log exactly as received, then a monitoring summary table and investigation priorities. Patterns that differ only by ids are one pattern. Status compares with the previous check and, for patterns missing from it, with the last 7 days of stored findings, so an error seen earlier is never called new. Values the log does not contain are left out, and related errors are marked confirmed only when they share a correlation id. This is presentation only: queries, thresholds, severity, and the incident lifecycle are unchanged.
+
+Every incident carries a task that stays open until you hand it to a developer, even after the incident resolves. `POST /v1/monitoring/incidents/{id}/task` takes `status` (`open`, `handed_off`, or `dismissed`), `assignee` (required for `handed_off`), an optional `ref` such as a Jira key or link, and a `note`. Handing off only records the handoff in this app and the incident history; nothing is sent to Jira or Teams. The page lists open tasks under "Waiting for a developer", and each service tab counts them. When no service names streams, one search runs across all streams.
+
+```json
+{"sentry_projects": ["platform:python", "payment", "trumpet-5-23"],
+ "sentry_project_cap": 30,
+ "services": [{"name": "payment", "graylog_streams": ["payment"], "sentry_projects": ["payment"]},
+              {"name": "trumpet", "graylog_streams": ["Trumpet Console log", "Trumpet Error web"],
+               "sentry_projects": ["trumpet-5-23"]}]}
+```
 
 ## Correlation
 

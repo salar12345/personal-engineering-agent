@@ -16,7 +16,7 @@ import httpx
 
 from engineering_agent.core.errors import PolicyError
 from engineering_agent.core.redaction import cap_text, redact_text
-from engineering_agent.domain.observability import LogEvent, LogPattern
+from engineering_agent.domain.observability import LogEvent, LogPattern, log_pattern_key
 from engineering_agent.integrations.http import send
 
 MAX_MESSAGES = 200
@@ -40,6 +40,7 @@ class GraylogClient:
         self._service_field = service_field
         self._correlation_fields = correlation_fields
         self._timeout = timeout
+        self._stream_ids: dict[str, str] | None = None
         headers = {"X-Requested-By": "engineering-agent", "Accept": "application/json"}
         auth = None
         if username and password:
@@ -71,11 +72,19 @@ class GraylogClient:
         end: datetime,
         service: str | None = None,
         allow_wide: bool = False,
+        streams: tuple[str, ...] = (),
     ) -> list[LogEvent]:
         self._check_range(start, end, allow_wide)
         full_query = query or "*"
         if service:
             full_query = f"{full_query} AND {self._service_field}:{service}"
+        scoped: dict[str, Any] = {}
+        if streams:
+            ids = self.stream_ids(streams)
+            scoped["filter"] = {
+                "type": "or",
+                "filters": [{"type": "stream", "id": stream_id} for stream_id in ids],
+            }
         payload = send(
             self._client,
             "POST",
@@ -85,6 +94,7 @@ class GraylogClient:
                     {
                         "id": "query",
                         "query": {"type": "elasticsearch", "query_string": full_query},
+                        **scoped,
                         "timerange": {
                             "type": "absolute",
                             "from": _stamp(_as_utc(start)),
@@ -137,12 +147,40 @@ class GraylogClient:
         start: datetime,
         end: datetime,
         allow_wide: bool = False,
+        streams: tuple[str, ...] = (),
     ) -> list[LogPattern]:
-        events = self.search(query=query, start=start, end=end, allow_wide=allow_wide)
-        counts: Counter[str] = Counter(event.message for event in events)
+        events = self.search(
+            query=query, start=start, end=end, allow_wide=allow_wide, streams=streams
+        )
+        counts: Counter[str] = Counter()
+        sample: dict[str, str] = {}
+        for event in events:
+            key = log_pattern_key(event.message)
+            counts[key] += 1
+            sample.setdefault(key, event.message)
         return [
-            LogPattern(message=message, count=count) for message, count in counts.most_common(20)
+            LogPattern(message=sample[key], count=count) for key, count in counts.most_common(20)
         ]
+
+    def stream_ids(self, streams: tuple[str, ...]) -> list[str]:
+        """Accept stream ids or titles (case ignored). An unknown name is refused."""
+        if self._stream_ids is None:
+            payload = send(self._client, "GET", "/api/streams", timeout=self._timeout).json()
+            found: dict[str, str] = {}
+            for item in payload.get("streams") or []:
+                if isinstance(item, dict) and item.get("id"):
+                    stream_id = str(item["id"])
+                    found[stream_id] = stream_id
+                    found[str(item.get("title") or "").strip().casefold()] = stream_id
+            self._stream_ids = found
+        ids: list[str] = []
+        for name in streams:
+            found_id = self._stream_ids.get(name) or self._stream_ids.get(name.strip().casefold())
+            if found_id is None:
+                raise PolicyError(f"Graylog stream {name!r} was not found")
+            if found_id not in ids:
+                ids.append(found_id)
+        return ids
 
     @staticmethod
     def _check_range(start: datetime, end: datetime, allow_wide: bool) -> None:

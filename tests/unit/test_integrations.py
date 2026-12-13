@@ -636,3 +636,40 @@ def test_jira_stays_inside_the_project() -> None:
     with pytest.raises(PolicyError):
         jira.get_issue("OTHER-1")
     assert seen == ["/rest/api/2/issue/SEL-2919"]
+
+
+def test_graylog_scopes_a_search_to_named_streams() -> None:
+    import json as _json
+
+    seen: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/streams":
+            return httpx.Response(
+                200,
+                json={
+                    "streams": [
+                        {"id": "s-pay", "title": "payment"},
+                        {"id": "s-tr", "title": "Trumpet Console log"},
+                    ]
+                },
+            )
+        seen["body"] = _json.loads(request.content)
+        return httpx.Response(200, json={"results": {}})
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="https://graylog.example"
+    )
+    graylog = GraylogClient(token="t", base_url="https://graylog.example", client=client)
+    now = datetime(2026, 12, 12, tzinfo=UTC)
+    graylog.patterns(
+        query="ERROR", start=now - timedelta(hours=1), end=now, streams=("trumpet console LOG", "s-pay")
+    )
+    body = seen["body"]
+    assert isinstance(body, dict)
+    assert body["queries"][0]["filter"] == {
+        "type": "or",
+        "filters": [{"type": "stream", "id": "s-tr"}, {"type": "stream", "id": "s-pay"}],
+    }
+    with pytest.raises(PolicyError):
+        graylog.stream_ids(("missing",))

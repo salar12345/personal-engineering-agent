@@ -5,18 +5,57 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Monitor</title>
   <style>
-    :root { color-scheme: light; --ink: #1c1915; --muted: #6d645b; --line: #e4dcd2; --paper: #f7f3ee; --card: #fffdf9; --accent: #9a3d1a; }
+    :root { color-scheme: light; --ink: #1c1915; --muted: #6d645b; --line: #e4dcd2; --paper: #f7f3ee; --card: #fffdf9; --accent: #9a3d1a; --high: #b3261e; --medium: #a15c00; --low: #4d6b3c; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: "Segoe UI", "Helvetica Neue", sans-serif; background: var(--paper); color: var(--ink); }
-    main { max-width: 760px; margin: 0 auto; padding: 28px 20px 48px; }
+    main { max-width: 960px; margin: 0 auto; padding: 28px 20px 48px; }
     h1 { margin: 0 0 8px; font-family: Palatino, "Palatino Linotype", serif; font-size: 32px; }
+    h2 { margin: 26px 0 8px; font-size: 18px; }
     a { color: var(--accent); }
     .muted { color: var(--muted); }
     button, .card { border: 1px solid var(--line); background: var(--card); border-radius: 16px; }
-    button { color: var(--ink); padding: 8px 14px; cursor: pointer; }
-    article { margin: 12px 0; padding: 14px 16px; }
-    h2 { margin: 22px 0 8px; font-size: 18px; }
-    pre { white-space: pre-wrap; font-family: inherit; }
+    button { color: var(--ink); padding: 8px 14px; cursor: pointer; font: inherit; }
+    .card { margin: 10px 0; padding: 14px 16px; }
+    pre { white-space: pre-wrap; font-family: inherit; margin: 10px 0 0; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 18px 0 4px; }
+    .tabs button[aria-pressed="true"] { background: var(--ink); color: var(--card); border-color: var(--ink); }
+    .count { display: inline-block; min-width: 20px; margin-left: 6px; padding: 0 6px; border-radius: 10px; background: var(--high); color: #fff; font-size: 12px; text-align: center; }
+    .tabs button[aria-pressed="true"] .count { background: var(--card); color: var(--high); }
+    .row { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+    .tag { font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; font-weight: 600; }
+    .sev-critical, .sev-high { color: var(--high); }
+    .sev-medium { color: var(--medium); }
+    .sev-low, .sev-info { color: var(--low); }
+    .resolved { opacity: 0.6; }
+    .title { font-weight: 600; margin: 8px 0 4px; overflow-wrap: anywhere; }
+    .desc { overflow-wrap: anywhere; font-size: 14px; margin: 0; max-height: 14em; overflow: hidden; position: relative; }
+    .desc.full { max-height: none; }
+    .md { overflow-wrap: anywhere; font-size: 14px; line-height: 1.45; }
+    .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { font-family: inherit; margin: 14px 0 6px; line-height: 1.3; }
+    .md h1 { font-size: 19px; } .md h2 { font-size: 17px; } .md h3 { font-size: 15px; } .md h4, .md h5, .md h6 { font-size: 14px; }
+    .md p { margin: 6px 0; }
+    .md ul, .md ol { margin: 6px 0; padding-left: 22px; }
+    .md li { margin: 3px 0; }
+    .md code { font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 12.5px; background: var(--paper); border: 1px solid var(--line); border-radius: 5px; padding: 0 4px; }
+    .md pre { white-space: pre-wrap; background: #221f1b; color: #f4efe8; border-radius: 10px; padding: 10px 12px; font-family: ui-monospace, "SFMono-Regular", Menlo, monospace; font-size: 12.5px; margin: 6px 0 10px; }
+    .md pre code { background: none; border: 0; padding: 0; color: inherit; }
+    .md table { border-collapse: collapse; margin: 6px 0; font-size: 13px; }
+    .md th, .md td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; }
+    .md td.num, .md th.num { text-align: right; }
+    .more { border: 0; background: none; color: var(--accent); padding: 0; font-size: 13px; }
+    .tabs button.stale { border-style: dashed; color: var(--muted); }
+    .actions { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    .actions button { padding: 4px 10px; font-size: 13px; }
+    .columns { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+    @media (max-width: 760px) { .columns { grid-template-columns: 1fr; } }
+    details summary { cursor: pointer; }
+    .task { margin-top: 12px; padding: 10px 12px; border-radius: 12px; background: var(--paper); border: 1px solid var(--line); }
+    .task.waiting { border-color: var(--high); background: #fff4f1; }
+    .task form { display: grid; gap: 8px; margin-top: 8px; }
+    .task input, .task textarea { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); width: 100%; }
+    .task .error { color: var(--high); margin: 0; }
+    .pill { font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--line); margin-left: 6px; }
+    .pill.waiting { color: var(--high); border-color: var(--high); }
   </style>
 </head>
 <body>
@@ -24,57 +63,380 @@
     <p><a href="/">Chat</a></p>
     <h1>Monitoring</h1>
     <p class="muted" id="schedule">Loading the schedule.</p>
-    <p><button id="run" type="button">Run now</button></p>
-    <h2>Incidents</h2>
-    <div id="incidents"></div>
+    <p>
+      <button id="toggle" type="button">Turn off</button>
+      <button id="run" type="button">Run now</button>
+      <label class="muted"><input id="show-resolved" type="checkbox"> Show resolved</label>
+    </p>
+    <nav class="tabs" id="tabs" aria-label="Services"></nav>
+    <section>
+      <h2 id="tasks-title">Waiting for a developer</h2>
+      <div id="tasks"></div>
+    </section>
+    <datalist id="developers"></datalist>
+    <div class="columns">
+      <section>
+        <h2 id="incidents-title">Incidents</h2>
+        <div id="incidents"></div>
+      </section>
+      <section>
+        <h2 id="reports-title">Reports</h2>
+        <div id="reports"></div>
+      </section>
+    </div>
     <h2>Runs</h2>
     <div id="runs"></div>
-    <h2>Report</h2>
-    <pre id="report" class="muted">Select an incident.</pre>
   </main>
   <script>
-    const schedule = document.querySelector("#schedule");
-    const incidents = document.querySelector("#incidents");
-    const runs = document.querySelector("#runs");
-    const report = document.querySelector("#report");
-    async function load() {
-      const current = await fetch("/v1/monitoring").then((response) => response.json());
-      schedule.textContent = current.enabled
-        ? "Checking every " + current.interval_seconds + " seconds (" + current.timezone + ")."
-        : "Monitoring is off for this workspace.";
-      const found = await fetch("/v1/monitoring/incidents").then((response) => response.json());
-      incidents.replaceChildren();
-      for (const item of found) {
-        const card = document.createElement("article");
-        card.className = "card";
-        const title = document.createElement("strong");
-        title.textContent = item.severity + " " + item.status + " " + (item.service || "");
-        const text = document.createElement("p");
-        text.textContent = item.title || "";
-        const open = document.createElement("button");
-        open.type = "button";
-        open.textContent = "Open report";
-        open.addEventListener("click", async () => {
-          const detail = await fetch("/v1/monitoring/incidents/" + item.id).then((response) => response.json());
-          report.textContent = detail.report || detail.title || "";
+    const ALL = "";
+    const OTHER = "(no service)";
+    const RANK = {critical: 0, high: 1, medium: 2, low: 3, info: 4};
+    const $ = (selector) => document.querySelector(selector);
+    const state = {enabled: true, schedule: {}, incidents: [], reports: [], selected: decodeURIComponent(location.hash.slice(1))};
+
+    function el(tag, props = {}, ...children) {
+      const node = Object.assign(document.createElement(tag), props);
+      node.append(...children.filter((child) => child !== null && child !== undefined));
+      return node;
+    }
+    const serviceOf = (item) => item.service || OTHER;
+    const isOpen = (incident) => incident.status !== "resolved";
+    const taskOpen = (incident) => (incident.task_status || "open") === "open";
+    const visible = (incident) => isOpen(incident) || taskOpen(incident);
+    const when = (value) => (value ? new Date(value).toLocaleString() : "");
+
+    function services() {
+      const names = new Set();
+      for (const item of state.schedule.services || []) if (item.name) names.add(item.name);
+      for (const name of state.schedule.monitored_services || []) names.add(name);
+      for (const item of state.incidents) names.add(serviceOf(item));
+      for (const item of state.reports) if (item.incident_id) names.add(serviceOf(item));
+      const open = (name) => state.incidents.filter((item) => serviceOf(item) === name && taskOpen(item)).length;
+      return [...names].sort((a, b) => open(b) - open(a) || a.localeCompare(b)).map((name) => ({name, open: open(name)}));
+    }
+
+    function renderTabs() {
+      const tabs = $("#tabs");
+      tabs.replaceChildren();
+      const totalOpen = state.incidents.filter(taskOpen).length;
+      const list = [{name: ALL, label: "All services", open: totalOpen}, ...services().map((item) => ({...item, label: item.name}))];
+      if (!list.some((item) => item.name === state.selected)) state.selected = ALL;
+      for (const item of list) {
+        const button = el("button", {type: "button", textContent: item.label});
+        button.setAttribute("aria-pressed", String(item.name === state.selected));
+        if (item.open) {
+          button.append(el("span", {className: "count", textContent: String(item.open)}));
+          button.title = item.open + (item.open === 1 ? " task" : " tasks") + " waiting for a developer";
+        }
+        const checked = state.schedule.monitored_services || [];
+        if (item.name !== ALL && checked.length && !checked.includes(item.name)) {
+          button.classList.add("stale");
+          button.title = "Not checked anymore; shown for its past incidents.";
+        }
+        button.addEventListener("click", () => {
+          state.selected = item.name;
+          history.replaceState(null, "", item.name ? "#" + encodeURIComponent(item.name) : location.pathname);
+          render();
         });
-        card.append(title, text, open);
-        incidents.append(card);
-      }
-      const history = await fetch("/v1/monitoring/runs").then((response) => response.json());
-      runs.replaceChildren();
-      for (const item of history) {
-        const card = document.createElement("article");
-        card.className = "card";
-        card.textContent = item.status + " " + (item.summary || "");
-        runs.append(card);
+        tabs.append(button);
       }
     }
-    document.querySelector("#run").addEventListener("click", async () => {
-      await fetch("/v1/monitoring/run", { method: "POST" });
+
+    function inScope(item) {
+      return state.selected === ALL || serviceOf(item) === state.selected;
+    }
+
+    async function setStatus(incident, status) {
+      await fetch("/v1/monitoring/incidents/" + incident.id + "/status", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({status}),
+      });
+      await load();
+    }
+
+    async function saveTask(incident, payload) {
+      const response = await fetch("/v1/monitoring/incidents/" + incident.id + "/task", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload),
+      });
+      if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw new Error(body.detail || "Could not save the task.");
+      }
+      await load();
+    }
+
+    function refNode(ref) {
+      if (/^https?:\/\//.test(ref)) return el("a", {href: ref, target: "_blank", rel: "noopener", textContent: ref});
+      return el("span", {textContent: ref});
+    }
+
+    function taskBlock(item) {
+      const status = item.task_status || "open";
+      const box = el("div", {className: "task" + (status === "open" ? " waiting" : "")});
+      const actions = el("div", {className: "actions"});
+      const button = (label, handler) => {
+        const node = el("button", {type: "button", textContent: label});
+        node.addEventListener("click", handler);
+        actions.append(node);
+      };
+      if (status === "open") {
+        box.append(el("strong", {textContent: "Task: waiting for a developer"}));
+        const form = el("form", {hidden: true});
+        const assignee = el("input", {name: "assignee", placeholder: "Developer", required: true, autocomplete: "off"});
+        assignee.setAttribute("list", "developers");
+        const ref = el("input", {name: "ref", placeholder: "Jira key or link (optional)"});
+        const note = el("textarea", {name: "note", rows: 2, placeholder: "Note for the handoff (optional)"});
+        const error = el("p", {className: "error"});
+        const save = el("button", {type: "submit", textContent: "Hand off"});
+        form.append(assignee, ref, note, el("div", {className: "actions"}, save), error);
+        form.addEventListener("submit", async (event) => {
+          event.preventDefault();
+          save.disabled = true;
+          try {
+            await saveTask(item, {status: "handed_off", assignee: assignee.value, ref: ref.value, note: note.value});
+          } catch (problem) {
+            error.textContent = problem.message;
+            save.disabled = false;
+          }
+        });
+        button("Hand off to a developer", () => { form.hidden = !form.hidden; if (!form.hidden) assignee.focus(); });
+        button("Dismiss", async () => {
+          if (confirm("Dismiss this task? It will no longer wait for a developer.")) await saveTask(item, {status: "dismissed"});
+        });
+        box.append(actions, form);
+      } else {
+        const line = el("p", {style: "margin:0"});
+        if (status === "handed_off") {
+          line.append(el("strong", {textContent: "Handed to " + item.assignee}), " · " + when(item.handed_off_at));
+          if (item.task_ref) line.append(" · ", refNode(item.task_ref));
+        } else {
+          line.append(el("strong", {textContent: "Task dismissed"}));
+        }
+        box.append(line);
+        if (item.task_note) box.append(el("p", {className: "muted", textContent: item.task_note}));
+        button("Reopen task", () => saveTask(item, {status: "open"}));
+        box.append(actions);
+      }
+      return box;
+    }
+
+    // Small Markdown renderer for reports: headings, lists, tables, code blocks, **bold**, `code`.
+    // It builds DOM nodes from text, so log content is never interpreted as HTML.
+    function inline(text) {
+      const nodes = [];
+      const pattern = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+      let last = 0;
+      for (const match of text.matchAll(pattern)) {
+        if (match.index > last) nodes.push(document.createTextNode(text.slice(last, match.index)));
+        const token = match[0];
+        nodes.push(token.startsWith("**") ? el("strong", {}, ...inline(token.slice(2, -2))) : el("code", {textContent: token.slice(1, -1)}));
+        last = match.index + token.length;
+      }
+      if (last < text.length) nodes.push(document.createTextNode(text.slice(last)));
+      return nodes;
+    }
+
+    function markdown(source) {
+      const root = el("div", {className: "md"});
+      const lines = String(source || "").replace(/\r/g, "").split("\n");
+      let paragraph = [];
+      const flush = () => {
+        if (paragraph.length) root.append(el("p", {}, ...inline(paragraph.join(" "))));
+        paragraph = [];
+      };
+      for (let index = 0; index < lines.length; index++) {
+        const line = lines[index];
+        if (line.startsWith("```")) {
+          flush();
+          const body = [];
+          for (index++; index < lines.length && !lines[index].startsWith("```"); index++) body.push(lines[index]);
+          root.append(el("pre", {}, el("code", {textContent: body.join("\n")})));
+          continue;
+        }
+        const heading = line.match(/^(#{1,6})\s+(.*)$/);
+        if (heading) {
+          flush();
+          root.append(el("h" + Math.min(6, heading[1].length + 1), {}, ...inline(heading[2])));
+          continue;
+        }
+        if (line.trim().startsWith("|")) {
+          flush();
+          const rows = [];
+          for (; index < lines.length && lines[index].trim().startsWith("|"); index++) rows.push(lines[index].trim());
+          index--;
+          const cells = (row) => row.replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
+          const align = rows[1] && /^\|[\s:|-]+\|$/.test(rows[1]) ? cells(rows[1]).map((cell) => cell.endsWith(":")) : [];
+          const table = el("table");
+          rows.forEach((row, position) => {
+            if (position === 1 && align.length) return;
+            const tag = position === 0 && align.length ? "th" : "td";
+            table.append(el("tr", {}, ...cells(row).map((cell, column) => el(tag, {className: align[column] ? "num" : ""}, ...inline(cell)))));
+          });
+          root.append(table);
+          continue;
+        }
+        const item = line.match(/^(\s*)(-|\d+\.)\s+(.*)$/);
+        if (item) {
+          flush();
+          const ordered = item[2] !== "-";
+          const list = el(ordered ? "ol" : "ul");
+          for (; index < lines.length; index++) {
+            const current = lines[index].match(/^(\s*)(-|\d+\.)\s+(.*)$/);
+            if (!current) break;
+            if (current[1].length >= 2 && list.lastElementChild) {
+              let nested = list.lastElementChild.querySelector(":scope > ul, :scope > ol");
+              if (!nested) {
+                nested = el(current[2] === "-" ? "ul" : "ol");
+                list.lastElementChild.append(nested);
+              }
+              nested.append(el("li", {}, ...inline(current[3])));
+            } else {
+              list.append(el("li", {}, ...inline(current[3])));
+            }
+          }
+          index--;
+          root.append(list);
+          continue;
+        }
+        if (!line.trim()) { flush(); continue; }
+        paragraph.push(line.trim());
+      }
+      flush();
+      return root;
+    }
+
+    function describe(item) {
+      const nodes = [el("p", {className: "title", textContent: item.title || ""})];
+      const text = (item.description || "").trim();
+      if (text && text !== (item.title || "").trim()) {
+        const desc = markdown(text);
+        desc.classList.add("desc");
+        nodes.push(desc);
+        if (text.split("\n").length > 8 || text.length > 600) {
+          const more = el("button", {type: "button", className: "more", textContent: "Show full description"});
+          more.addEventListener("click", () => {
+            const full = desc.classList.toggle("full");
+            more.textContent = full ? "Show less" : "Show full description";
+          });
+          nodes.push(more);
+        }
+      }
+      return nodes;
+    }
+
+    function taskRow(item) {
+      const head = el("div", {className: "row"},
+        el("span", {className: "tag sev-" + item.severity, textContent: item.severity + " · " + serviceOf(item)}),
+        el("span", {className: "muted", textContent: "incident " + item.status + " · " + when(item.first_detected_at)}));
+      return el("article", {className: "card"}, head, ...describe(item), taskBlock(item));
+    }
+
+    function incidentCard(item) {
+      const head = el("div", {className: "row"},
+        el("span", {className: "tag sev-" + item.severity, textContent: item.severity + " · " + item.status}),
+        el("span", {className: "muted", textContent: state.selected === ALL ? serviceOf(item) : ""}));
+      const body = describe(item);
+      const meta = el("p", {className: "muted", textContent: "First " + when(item.first_detected_at) + " · last " + when(item.last_detected_at)});
+      const detail = el("div", {hidden: true});
+      const actions = el("div", {className: "actions"});
+      const open = el("button", {type: "button", textContent: "Report"});
+      open.addEventListener("click", async () => {
+        if (!detail.hidden) { detail.hidden = true; return; }
+        const found = await fetch("/v1/monitoring/incidents/" + item.id).then((response) => response.json());
+        detail.replaceChildren(markdown(found.report || found.hypothesis || "No report yet."));
+        detail.hidden = false;
+      });
+      actions.append(open);
+      for (const [status, label] of [["investigating", "Investigating"], ["resolved", "Resolve"]]) {
+        if (item.status === status) continue;
+        const button = el("button", {type: "button", textContent: label});
+        button.addEventListener("click", () => setStatus(item, status));
+        actions.append(button);
+      }
+      return el("article", {className: "card" + (isOpen(item) ? "" : " resolved")}, head, ...body, meta, actions, detail,
+        taskOpen(item) ? el("p", {}, el("span", {className: "pill waiting", textContent: "task waiting for a developer"})) : taskBlock(item));
+    }
+
+    function reportCard(item) {
+      const label = (item.severity ? item.severity + " · " : "") + (item.title || "Report");
+      let task = null;
+      if (item.task_status === "open") task = el("span", {className: "pill waiting", textContent: "task open"});
+      else if (item.task_status === "handed_off") task = el("span", {className: "pill", textContent: "→ " + item.assignee + (item.task_ref ? " · " + item.task_ref : "")});
+      else if (item.task_status === "dismissed") task = el("span", {className: "pill", textContent: "task dismissed"});
+      const summary = el("summary", {},
+        el("span", {className: "tag sev-" + (item.severity || "info"), textContent: label}), task,
+        el("div", {className: "muted", textContent: when(item.created_at) + (state.selected === ALL && item.service ? " · " + item.service : "")}));
+      return el("details", {className: "card"}, summary, markdown(item.body || ""));
+    }
+
+    function render() {
+      renderTabs();
+      const name = state.selected || "all services";
+      $("#incidents-title").textContent = "Incidents — " + name;
+      $("#reports-title").textContent = "Reports — " + name;
+      const showResolved = $("#show-resolved").checked;
+      const waiting = state.incidents.filter(inScope).filter(taskOpen)
+        .sort((a, b) => (RANK[a.severity] ?? 9) - (RANK[b.severity] ?? 9) || String(a.first_detected_at).localeCompare(String(b.first_detected_at)));
+      $("#tasks-title").textContent = "Waiting for a developer — " + name + " (" + waiting.length + ")";
+      $("#tasks").replaceChildren(...(waiting.length ? waiting.map(taskRow) : [el("p", {className: "muted", textContent: "Every task has been handed to a developer."})]));
+      const developers = [...new Set(state.incidents.map((item) => item.assignee).filter(Boolean))].sort();
+      $("#developers").replaceChildren(...developers.map((value) => el("option", {value})));
+      const incidents = state.incidents
+        .filter(inScope)
+        .filter((item) => showResolved || visible(item))
+        .sort((a, b) => (RANK[a.severity] ?? 9) - (RANK[b.severity] ?? 9) || String(b.last_detected_at).localeCompare(String(a.last_detected_at)));
+      $("#incidents").replaceChildren(...(incidents.length ? incidents.map(incidentCard) : [el("p", {className: "muted", textContent: "No open incident."})]));
+      const reports = state.reports.filter((item) => state.selected === ALL || (item.incident_id && serviceOf(item) === state.selected));
+      $("#reports").replaceChildren(...(reports.length ? reports.map(reportCard) : [el("p", {className: "muted", textContent: "No report yet."})]));
+    }
+
+    async function load() {
+      const json = (url) => fetch(url).then((response) => response.json());
+      const [schedule, incidents, reports, runs] = await Promise.all([
+        json("/v1/monitoring"), json("/v1/monitoring/incidents"), json("/v1/monitoring/reports"), json("/v1/monitoring/runs"),
+      ]);
+      state.schedule = schedule;
+      state.enabled = Boolean(schedule.enabled);
+      state.incidents = Array.isArray(incidents) ? incidents : [];
+      state.reports = Array.isArray(reports) ? reports : [];
+      $("#toggle").textContent = state.enabled ? "Turn off" : "Turn on";
+      $("#schedule").textContent = state.enabled
+        ? "Checking every " + Math.round(schedule.interval_seconds / 60) + " minutes (" + schedule.timezone + "). Next check " + when(schedule.next_due_at) + "."
+        : "Monitoring is off for this workspace.";
+      $("#runs").replaceChildren(...(Array.isArray(runs) ? runs : []).slice(0, 10).map((item) => {
+        const errors = [["Grafana", item.grafana_error], ["Graylog", item.graylog_error], ["Sentry", item.sentry_error]]
+          .filter(([, error]) => error).map(([name, error]) => name + ": " + error).join(" · ");
+        return el("article", {className: "card"},
+          el("div", {className: "row"}, el("strong", {textContent: item.status}), el("span", {className: "muted", textContent: when(item.finished_at || item.slot)})),
+          el("p", {textContent: item.summary || ""}),
+          errors ? el("p", {className: "sev-high", textContent: errors}) : null);
+      }));
+      render();
+    }
+
+    $("#toggle").addEventListener("click", async () => {
+      await fetch("/v1/monitoring", {
+        method: "PUT",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({enabled: !state.enabled}),
+      });
       await load();
     });
+    $("#run").addEventListener("click", async (event) => {
+      event.target.disabled = true;
+      event.target.textContent = "Running…";
+      try { await fetch("/v1/monitoring/run", {method: "POST"}); } finally {
+        event.target.disabled = false;
+        event.target.textContent = "Run now";
+      }
+      await load();
+    });
+    $("#show-resolved").addEventListener("change", render);
     load();
+    setInterval(load, 60000);
   </script>
 </body>
 </html>

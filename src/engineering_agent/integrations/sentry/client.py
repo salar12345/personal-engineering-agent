@@ -86,6 +86,21 @@ class SentryClient:
         ).json()
         return [str(item.get("slug")) for item in payload if item.get("slug")]
 
+    def project_platforms(self) -> dict[str, str]:
+        """Slug to Sentry platform (for example python-django) for allowlisted projects."""
+        payload = send(
+            self._client,
+            "GET",
+            f"/api/0/organizations/{self._org}/projects/",
+            params={"all_projects": "1"},
+            timeout=self._timeout,
+        ).json()
+        return {
+            str(item.get("slug")): str(item.get("platform") or "")
+            for item in payload
+            if item.get("slug") and str(item.get("slug")) in self._allowlist
+        }
+
     def _allowed(self, project: str) -> None:
         if project not in self._allowlist:
             raise PermissionDenied("sentry project is not on the workspace allowlist")

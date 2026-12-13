@@ -1,4 +1,8 @@
-"""Durable hourly monitoring runs, incidents, and notifications."""
+"""Durable hourly monitoring runs, incidents, and notifications.
+
+schema.sql, which 0001 loads, already holds these objects, so a fresh database
+reaches this revision with them in place. Every statement is safe to repeat.
+"""
 
 from __future__ import annotations
 
@@ -10,7 +14,7 @@ branch_labels = None
 depends_on = None
 
 _TABLES = """
-CREATE TABLE monitoring_schedules (
+CREATE TABLE IF NOT EXISTS monitoring_schedules (
   workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
   enabled boolean NOT NULL DEFAULT true,
   interval_seconds integer NOT NULL DEFAULT 3600,
@@ -27,7 +31,7 @@ CREATE TABLE monitoring_schedules (
   next_due_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE monitoring_runs (
+CREATE TABLE IF NOT EXISTS monitoring_runs (
   id uuid PRIMARY KEY,
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   slot timestamptz NOT NULL,
@@ -44,7 +48,7 @@ CREATE TABLE monitoring_runs (
   UNIQUE (workspace_id, slot)
 );
 
-CREATE TABLE monitoring_findings (
+CREATE TABLE IF NOT EXISTS monitoring_findings (
   id uuid PRIMARY KEY,
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   run_id uuid NOT NULL REFERENCES monitoring_runs(id) ON DELETE CASCADE,
@@ -59,7 +63,7 @@ CREATE TABLE monitoring_findings (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE incidents (
+CREATE TABLE IF NOT EXISTS incidents (
   id uuid PRIMARY KEY,
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   fingerprint text NOT NULL,
@@ -75,11 +79,11 @@ CREATE TABLE incidents (
   actions jsonb NOT NULL DEFAULT '[]'::jsonb
 );
 
-CREATE UNIQUE INDEX incidents_open_fingerprint
+CREATE UNIQUE INDEX IF NOT EXISTS incidents_open_fingerprint
   ON incidents (workspace_id, fingerprint)
   WHERE status <> 'resolved';
 
-CREATE TABLE incident_events (
+CREATE TABLE IF NOT EXISTS incident_events (
   id uuid PRIMARY KEY,
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   incident_id uuid NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
@@ -89,14 +93,14 @@ CREATE TABLE incident_events (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE incident_evidence (
+CREATE TABLE IF NOT EXISTS incident_evidence (
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   incident_id uuid NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
   finding_id uuid NOT NULL REFERENCES monitoring_findings(id) ON DELETE CASCADE,
   PRIMARY KEY (incident_id, finding_id)
 );
 
-CREATE TABLE monitoring_reports (
+CREATE TABLE IF NOT EXISTS monitoring_reports (
   id uuid PRIMARY KEY,
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   run_id uuid REFERENCES monitoring_runs(id) ON DELETE CASCADE,
@@ -105,7 +109,7 @@ CREATE TABLE monitoring_reports (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE notification_history (
+CREATE TABLE IF NOT EXISTS notification_history (
   id uuid PRIMARY KEY,
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   incident_id uuid REFERENCES incidents(id) ON DELETE CASCADE,
@@ -115,10 +119,10 @@ CREATE TABLE notification_history (
   UNIQUE (incident_id, reason, channel)
 );
 
-CREATE INDEX monitoring_schedules_due_idx ON monitoring_schedules (next_due_at);
-CREATE INDEX monitoring_runs_status_idx ON monitoring_runs (status, available_at);
-CREATE INDEX monitoring_findings_run_idx ON monitoring_findings (run_id);
-CREATE INDEX notification_history_incident_idx ON notification_history (incident_id, reason);
+CREATE INDEX IF NOT EXISTS monitoring_schedules_due_idx ON monitoring_schedules (next_due_at);
+CREATE INDEX IF NOT EXISTS monitoring_runs_status_idx ON monitoring_runs (status, available_at);
+CREATE INDEX IF NOT EXISTS monitoring_findings_run_idx ON monitoring_findings (run_id);
+CREATE INDEX IF NOT EXISTS notification_history_incident_idx ON notification_history (incident_id, reason);
 """
 
 _RLS = """
@@ -139,6 +143,7 @@ BEGIN
   LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', table_name);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', table_name);
+    EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', table_name);
     EXECUTE format(
       'CREATE POLICY tenant_isolation ON %I USING (workspace_id = app_current_workspace()) WITH CHECK (workspace_id = app_current_workspace())',
       table_name

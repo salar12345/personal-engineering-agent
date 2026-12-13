@@ -38,9 +38,13 @@ class MonitorPort(Protocol):
 
     def incidents(self) -> list[dict[str, object]]: ...
 
+    def reports(self, service: str | None = None) -> list[dict[str, object]]: ...
+
     def incident(self, incident_id: str) -> dict[str, object]: ...
 
     def set_status(self, incident_id: str, status: str) -> dict[str, object]: ...
+
+    def set_task(self, incident_id: str, payload: dict[str, object]) -> dict[str, object]: ...
 
 
 class ChatPort(Protocol):
@@ -57,6 +61,7 @@ class Runtime:
     chat: ChatPort | None = None
     finish_git: Callable[[str], dict[str, object]] | None = None
     teams_status: Callable[[], dict[str, object]] | None = None
+    teams_watching: Callable[[bool], dict[str, object]] | None = None
     monitor: MonitorPort | None = None
 
 
@@ -75,6 +80,10 @@ class GitCodeIn(BaseModel):
     otp: str
 
 
+class TeamsWatchIn(BaseModel):
+    enabled: bool
+
+
 class MonitorScheduleIn(BaseModel):
     enabled: bool | None = None
     interval_seconds: int | None = None
@@ -88,6 +97,13 @@ class MonitorScheduleIn(BaseModel):
     sentry_projects: list[str] | None = None
     sentry_project_cap: int | None = None
     thresholds: dict[str, float] | None = None
+
+
+class IncidentTaskIn(BaseModel):
+    status: str
+    assignee: str = ""
+    ref: str = ""
+    note: str = ""
 
 
 class IncidentStatusIn(BaseModel):
@@ -189,12 +205,30 @@ def create_app(runtime: Runtime) -> FastAPI:
         except EngineeringAgentError as exc:
             raise chat_error(exc) from exc
 
+    @app.get("/v1/monitoring/reports")
+    def monitoring_reports(
+        service: str | None = None, _: None = Depends(require_token)
+    ) -> list[dict[str, object]]:
+        try:
+            return monitor_api().reports(service)
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
     @app.get("/v1/monitoring/incidents/{incident_id}")
     def monitoring_incident(
         incident_id: str, _: None = Depends(require_token)
     ) -> dict[str, object]:
         try:
             return monitor_api().incident(incident_id)
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.post("/v1/monitoring/incidents/{incident_id}/task")
+    def monitoring_task(
+        incident_id: str, body: IncidentTaskIn, _: None = Depends(require_token)
+    ) -> dict[str, object]:
+        try:
+            return monitor_api().set_task(incident_id, body.model_dump())
         except EngineeringAgentError as exc:
             raise chat_error(exc) from exc
 
@@ -212,11 +246,18 @@ def create_app(runtime: Runtime) -> FastAPI:
         if runtime.teams_status is None:
             return {
                 "connected": False,
+                "watching": False,
                 "user_code": "",
                 "verification_uri": "",
                 "detail": "Teams watcher is not running.",
             }
         return runtime.teams_status()
+
+    @app.post("/v1/teams/watching")
+    def teams_watching(body: TeamsWatchIn, _: None = Depends(require_token)) -> dict[str, object]:
+        if runtime.teams_watching is None:
+            raise HTTPException(status_code=503, detail="Teams watcher is not running.")
+        return runtime.teams_watching(body.enabled)
 
     @app.post("/v1/git/otp")
     def git_otp(body: GitCodeIn, _: None = Depends(require_token)) -> dict[str, object]:

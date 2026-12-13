@@ -5,11 +5,19 @@ from __future__ import annotations
 import hashlib
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, Field
 
 from engineering_agent.domain.enums import Severity
+from engineering_agent.domain.graylog_report import (
+    graylog_report,
+    parse_log,
+    short_title,
+    shorten,
+)
+from engineering_agent.domain.observability import log_pattern_key
 
 MIN_INTERVAL_SECONDS = 300
 MAX_INTERVAL_SECONDS = 86400
@@ -155,6 +163,101 @@ def metric_finding(
     )
 
 
+PLATFORM_PREFIX = "platform:"
+
+
+def wants_platforms(entries: list[str]) -> bool:
+    return any(entry.strip().casefold().startswith(PLATFORM_PREFIX) for entry in entries)
+
+
+def resolve_sentry_projects(entries: list[str], platforms: dict[str, str]) -> list[str]:
+    """Expand `platform:python` into every project whose platform is python or python-*.
+
+    Plain entries are project slugs and keep their order. Duplicates are dropped.
+    """
+    chosen: list[str] = []
+    for raw in entries:
+        entry = raw.strip()
+        if not entry:
+            continue
+        if entry.casefold().startswith(PLATFORM_PREFIX):
+            wanted = entry[len(PLATFORM_PREFIX) :].strip().casefold()
+            matches = sorted(
+                slug
+                for slug, platform in platforms.items()
+                if wanted
+                and (platform.casefold() == wanted or platform.casefold().startswith(wanted + "-"))
+            )
+        else:
+            matches = [entry]
+        for slug in matches:
+            if slug not in chosen:
+                chosen.append(slug)
+    return chosen
+
+
+def graylog_scopes(services: list[dict[str, object]]) -> list[tuple[str, tuple[str, ...]]]:
+    """Services that name Graylog streams, as (service, streams)."""
+    scopes: list[tuple[str, tuple[str, ...]]] = []
+    for item in services:
+        name = str(item.get("name") or "").strip()
+        streams = item.get("graylog_streams")
+        if not name or not isinstance(streams, list):
+            continue
+        cleaned = tuple(str(stream).strip() for stream in streams if str(stream).strip())
+        if cleaned:
+            scopes.append((name, cleaned))
+    return scopes
+
+
+def sentry_owners(services: list[dict[str, object]]) -> dict[str, str]:
+    """Sentry project slug to the service name that lists it under sentry_projects."""
+    owners: dict[str, str] = {}
+    for item in services:
+        name = str(item.get("name") or "").strip()
+        projects = item.get("sentry_projects")
+        if not name or not isinstance(projects, list):
+            continue
+        for project in projects:
+            slug = str(project).strip()
+            if slug:
+                owners.setdefault(slug, name)
+    return owners
+
+
+def monitored_services(services: list[dict[str, object]], projects: list[str]) -> list[str]:
+    """Every service a run checks: configured names, then Sentry projects under their owner."""
+    owners = sentry_owners(services)
+    names: list[str] = []
+    for item in services:
+        name = str(item.get("name") or "").strip()
+        if name and name not in names:
+            names.append(name)
+    for project in projects:
+        name = owners.get(project, project)
+        if name not in names:
+            names.append(name)
+    return names
+
+
+TASK_STATUSES = ("open", "handed_off", "dismissed")
+
+
+def clean_task(status: str, assignee: str, ref: str, note: str) -> tuple[str, str, str, str] | str:
+    """Validate a task change. Returns the cleaned fields, or a reason it was refused."""
+    status = status.strip()
+    if status not in TASK_STATUSES:
+        return "task status is not recognized"
+    assignee = " ".join(assignee.split())[:120]
+    ref = ref.strip()[:120]
+    note = note.strip()[:2000]
+    if status == "handed_off" and not assignee:
+        return "name the developer the task is handed to"
+    if status == "open":
+        return status, "", "", note
+    return status, assignee, ref, note
+
+
 def log_findings(
     patterns: list[tuple[str, int]],
     previous: dict[str, int],
@@ -165,7 +268,7 @@ def log_findings(
     minimum = int(thresholds.get("min_count", 20))
     found: list[ObservedFinding] = []
     for message, count in patterns:
-        signature = normalize_signature(message)
+        signature = normalize_signature(log_pattern_key(message))
         if not signature:
             continue
         severity = ratio_severity(count, previous.get(signature, 0), ratio=ratio, minimum=minimum)
@@ -277,9 +380,138 @@ def _max_severity(findings: list[ObservedFinding]) -> Severity:
     return max((item.severity for item in findings), key=lambda item: _SEVERITY_RANK[item])
 
 
+SOURCE_NAMES = {"grafana": "Grafana", "graylog": "Graylog", "sentry": "Sentry"}
+
+_shorten = shorten
+
+
+def finding_headline(finding: ObservedFinding) -> str:
+    if finding.source == "graylog" and finding.detail:
+        return short_title(parse_log(finding.detail))
+    summary = finding.summary
+    if (
+        finding.source == "sentry"
+        and finding.service
+        and summary.startswith(finding.service + ": ")
+    ):
+        summary = summary[len(finding.service) + 2 :]
+    return _shorten(summary, 140)
+
+
+def _ordered(findings: list[ObservedFinding]) -> list[ObservedFinding]:
+    return sorted(
+        findings,
+        key=lambda item: (-_SEVERITY_RANK[item.severity], -item.current_count, item.signature),
+    )
+
+
+def _merged(findings: list[ObservedFinding]) -> list[ObservedFinding]:
+    """One entry per problem: log lines with the same headline are added together."""
+    merged: dict[tuple[str, str], ObservedFinding] = {}
+    for item in _ordered(findings):
+        key = (item.source, finding_headline(item) if item.source == "graylog" else item.signature)
+        kept = merged.get(key)
+        if kept is None:
+            merged[key] = item
+        else:
+            merged[key] = kept.model_copy(
+                update={
+                    "current_count": kept.current_count + item.current_count,
+                    "previous_count": kept.previous_count + item.previous_count,
+                }
+            )
+    return _ordered(list(merged.values()))
+
+
 def _title(findings: list[ObservedFinding]) -> str:
-    lead = max(findings, key=lambda item: _SEVERITY_RANK[item.severity])
-    return lead.summary[:180]
+    ordered = _merged(findings)
+    lead = ordered[0]
+    service = lead.service or next((item.service for item in ordered if item.service), "")
+    what = finding_headline(lead)
+    title = f"{service}: {what}" if service else what
+    if len(ordered) > 1:
+        title += f" (+{len(ordered) - 1} more)"
+    return title[:200]
+
+
+def _finding_sentence(finding: ObservedFinding) -> str:
+    what = finding_headline(finding)
+    if finding.source == "graylog":
+        before = (
+            "not seen in the previous check"
+            if finding.previous_count == 0
+            else f"{finding.previous_count} in the previous check"
+        )
+        return f"{what} — logged {finding.current_count} times in this check ({before})."
+    if finding.source == "sentry":
+        grown = (
+            "new since the previous check"
+            if finding.previous_count == 0
+            else f"{finding.previous_count} at the previous check"
+        )
+        return f"{what} — {finding.current_count} events in total ({grown})."
+    return finding.summary
+
+
+def _other_sources(findings: list[ObservedFinding]) -> list[str]:
+    lines: list[str] = []
+    for item in _merged(findings):
+        if item.source == "graylog":
+            continue
+        line = f"- **{SOURCE_NAMES.get(item.source, item.source)}:** {_finding_sentence(item)}"
+        if item.source == "sentry":
+            seen = f", last seen {item.detail}" if item.detail else ""
+            line += f" Sentry issue `{item.signature}`{seen}."
+        lines.append(line)
+    return lines
+
+
+def describe_incident(
+    findings: list[ObservedFinding],
+    service: str = "",
+    previous_rows: list[dict[str, Any]] | None = None,
+    history_rows: list[dict[str, Any]] | None = None,
+) -> str:
+    """Markdown for the incident description: the Graylog report, then other sources."""
+    if not findings:
+        return ""
+    ordered = _merged(findings)
+    service = service or next((item.service for item in ordered if item.service), "")
+    others = _other_sources(findings)
+    if not any(item.source == "graylog" for item in findings):
+        count = len(ordered)
+        signals = "1 signal" if count == 1 else f"{count} signals"
+        sources = sorted({SOURCE_NAMES.get(item.source, item.source) for item in ordered})
+        head = (
+            f"{service or 'An unidentified service'}: {signals} from {', '.join(sources)}, "
+            f"highest severity {ordered[0].severity.value}."
+        )
+        return "\n".join([head, "", *others[:10]])
+    _summary, report = graylog_report(
+        findings, previous_rows, service=service, level=2, history_rows=history_rows
+    )
+    if others:
+        report += "\n\n## Other Sources\n\n" + "\n".join(others[:10])
+    return report
+
+
+def incident_summary(
+    findings: list[ObservedFinding],
+    service: str = "",
+    previous_rows: list[dict[str, Any]] | None = None,
+    history_rows: list[dict[str, Any]] | None = None,
+) -> str:
+    """One or two sentences for the report's executive summary."""
+    if any(item.source == "graylog" for item in findings):
+        summary, _report = graylog_report(
+            findings, previous_rows, service=service, history_rows=history_rows
+        )
+        others = [item for item in _merged(findings) if item.source != "graylog"]
+        if others:
+            names = sorted({SOURCE_NAMES.get(item.source, item.source) for item in others})
+            summary += f" {len(others)} related signals came from {', '.join(names)}."
+        return summary
+    return describe_incident(findings, service).split("\n", 1)[0]
 
 
 def plan_incident_changes(
@@ -384,19 +616,27 @@ def render_report(
     hypothesis: str,
     actions: list[str],
     confidence: str,
+    previous_rows: list[dict[str, Any]] | None = None,
+    history_rows: list[dict[str, Any]] | None = None,
 ) -> str:
     sections: dict[str, list[str]] = {name: [] for name in ("grafana", "graylog", "sentry")}
     for finding in findings:
         bucket = sections.get(finding.source)
-        line = f"- {finding.summary}"
+        line = f"- {_finding_sentence(finding)}"
+        if finding.source == "graylog" and finding.detail:
+            line += f"\n  Sample: {_shorten(finding.detail, 300)}"
+        elif finding.source == "sentry":
+            line += f"\n  Sentry issue {finding.signature}"
         if bucket is None:
             sections.setdefault(finding.source, []).append(line)
         else:
             bucket.append(line)
+
     def block(name: str) -> str:
         lines = sections.get(name) or ["- No finding from this source."]
         return "\n".join(lines)
 
+    _gl_summary, graylog_section = graylog_report(findings, previous_rows, service=service, level=4)
     steps = "\n".join(f"{index}. {step}" for index, step in enumerate(actions, start=1))
     if not steps:
         steps = "1. Review the evidence before changing production."
@@ -414,7 +654,7 @@ def render_report(
         f"{summary}\n\n"
         "## Findings\n\n"
         f"### Grafana\n{block('grafana')}\n\n"
-        f"### Graylog\n{block('graylog')}\n\n"
+        f"### Graylog\n\n{graylog_section}\n\n"
         f"### Sentry\n{block('sentry')}\n\n"
         "## Correlation Analysis\n\n"
         "Findings that share a service name or the same error signature are one incident.\n\n"

@@ -26,6 +26,7 @@ from engineering_agent.application.services import (
 )
 from engineering_agent.core.config import Settings, load_settings
 from engineering_agent.core.errors import (
+    EngineeringAgentError,
     IntegrationAuthError,
     IntegrationError,
     InvalidRequest,
@@ -216,13 +217,15 @@ def build_api(settings: Settings | None = None) -> FastAPI:
         if resolved.paths.api_token.exists():
             token = resolved.paths.api_token.read_text(encoding="utf-8").strip() or token
         return create_app(Runtime(settings=resolved, token=token))
+    teams_status, teams_watching = _start_teams(context)
     return create_app(
         Runtime(
             settings=context.settings,
             token=context.token,
             chat=_browser_chat(context),
             finish_git=lambda otp: _finish_git(context, otp),
-            teams_status=_start_teams(context),
+            teams_status=teams_status,
+            teams_watching=teams_watching,
             monitor=_start_monitor(context),
         )
     )
@@ -232,9 +235,7 @@ def command_runner() -> CommandRunner:
     return CommandRunner()
 
 
-def _teams_mailbox(
-    context: AppContext, workspace_id: UUID
-) -> tuple[Any, str | None]:
+def _teams_mailbox(context: AppContext, workspace_id: UUID) -> tuple[Any, str | None]:
     from engineering_agent.teams_loop import open_mailbox
 
     try:
@@ -294,7 +295,9 @@ def _reject_unattended(_name: str, _arguments: dict[str, object]) -> bool:
     return False
 
 
-def _start_teams(context: AppContext) -> Callable[[], dict[str, object]]:
+def _start_teams(
+    context: AppContext,
+) -> tuple[Callable[[], dict[str, object]], Callable[[bool], dict[str, object]]]:
     from engineering_agent.teams_loop import start_teams
 
     def load_secret() -> str | None:
@@ -606,8 +609,12 @@ def execute_monitor_run(context: AppContext, workspace_id: UUID, run_id: UUID) -
     with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
         schedule = repository.ensure_schedule(session, workspace_id, now)
         previous = repository.previous_findings(session, workspace_id)
+        history = repository.recent_graylog_findings(session, workspace_id, now - timedelta(days=7))
     metrics, logs, errors, _notices = _observability(context, workspace_id)
-    projects = schedule.sentry_projects or _sentry_project_names(context, workspace_id)
+    projects = _monitor_projects(
+        schedule.sentry_projects or _sentry_project_names(context, workspace_id), errors
+    )
+    _remember_monitored(workspace_id, schedule.services, projects, schedule.sentry_project_cap)
 
     def analyze(group: list[Any], evidence_ids: set[UUID]) -> IncidentReport | None:
         return _monitor_analysis(context, workspace_id, group, evidence_ids)
@@ -635,6 +642,8 @@ def execute_monitor_run(context: AppContext, workspace_id: UUID, run_id: UUID) -
                 finding_ids=finding_ids,
                 now=now,
                 analyze=analyze,
+                previous_rows=previous,
+                history_rows=history,
             )
             repository.finish_run(
                 session,
@@ -650,7 +659,9 @@ def execute_monitor_run(context: AppContext, workspace_id: UUID, run_id: UUID) -
         _fail_monitor_run(context, workspace_id, run_id, type(exc).__name__)
 
 
-def _fail_monitor_run(context: AppContext, workspace_id: UUID, run_id: UUID, error_class: str) -> None:
+def _fail_monitor_run(
+    context: AppContext, workspace_id: UUID, run_id: UUID, error_class: str
+) -> None:
     from engineering_agent.persistence.repositories.monitoring import MonitorRepository
 
     repository = MonitorRepository()
@@ -710,6 +721,64 @@ def _monitor_analysis(
     return report
 
 
+def _monitor_projects(entries: list[str], errors: object) -> list[str]:
+    """Expand platform:<name> entries with the platforms Sentry reports for allowlisted projects."""
+    from engineering_agent.domain.monitoring import resolve_sentry_projects, wants_platforms
+
+    platforms: dict[str, str] = {}
+    lookup = getattr(errors, "project_platforms", None)
+    if wants_platforms(entries) and callable(lookup):
+        try:
+            platforms = dict(lookup())
+        except EngineeringAgentError as exc:
+            import structlog
+
+            structlog.get_logger(__name__).warning(
+                "sentry_platforms_failed", error=type(exc).__name__
+            )
+    return resolve_sentry_projects(entries, platforms)
+
+
+_MONITORED: dict[UUID, tuple[float, list[str]]] = {}
+_MONITORED_TTL = 3600.0
+
+
+def _remember_monitored(
+    workspace_id: UUID, services: list[dict[str, object]], projects: list[str], cap: int
+) -> list[str]:
+    import time
+
+    from engineering_agent.domain.monitoring import monitored_services
+
+    names = monitored_services(services, projects[: max(1, cap)])
+    _MONITORED[workspace_id] = (time.monotonic() + _MONITORED_TTL, names)
+    return names
+
+
+def monitored_service_names(context: AppContext, workspace_id: UUID) -> list[str]:
+    """Services the next run checks. Resolving platform entries asks Sentry, so it is cached."""
+    import time
+
+    from engineering_agent.persistence.repositories.monitoring import MonitorRepository
+
+    cached = _MONITORED.get(workspace_id)
+    if cached is not None and cached[0] > time.monotonic():
+        return list(cached[1])
+    with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
+        schedule = MonitorRepository().ensure_schedule(session, workspace_id, datetime.now(UTC))
+    entries = schedule.sentry_projects or _sentry_project_names(context, workspace_id)
+    errors = None
+    if schedule.sentry_enabled:
+        try:
+            _metrics, _logs, errors, _notices = _observability(context, workspace_id)
+        except EngineeringAgentError:
+            errors = None
+    projects = _monitor_projects(entries, errors)
+    return _remember_monitored(
+        workspace_id, schedule.services, projects, schedule.sentry_project_cap
+    )
+
+
 def _sentry_project_names(context: AppContext, workspace_id: UUID) -> list[str]:
     with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
         raw = session.execute(
@@ -755,18 +824,33 @@ def _start_monitor(context: AppContext) -> Any:
                 log.warning("monitor_cycle_failed", error=type(exc).__name__)
             time.sleep(60)
 
-    threading.Thread(target=loop, name="monitor", daemon=True).start()
-
     def active() -> WorkspaceView:
         raw = read_active_workspace(context.settings.paths.active_workspace_file)
         if raw is None:
             raise NotFound("no active workspace")
         return context.workspaces.require_active(UUID(raw))
 
+    def monitored(workspace_id: UUID) -> list[str]:
+        try:
+            return monitored_service_names(context, workspace_id)
+        except Exception as exc:
+            log.warning("monitored_services_failed", error=type(exc).__name__)
+            return []
+
+    def warm() -> None:
+        try:
+            monitored(active().id)
+        except Exception as exc:
+            log.warning("monitored_services_failed", error=type(exc).__name__)
+
+    threading.Thread(target=warm, name="monitor-warm", daemon=True).start()
+    threading.Thread(target=loop, name="monitor", daemon=True).start()
+
     return MonitorService(
         context.session_factory,
         active,
         lambda workspace_id, run_id: execute_monitor_run(context, workspace_id, run_id),
+        monitored,
     )
 
 
@@ -864,7 +948,9 @@ def _tools_for(
     notices.extend(service_notices)
     if metrics is not None or logs is not None or errors is not None:
         available.extend(observability_tools(metrics, logs, errors))
-    brain, notice = optional_integration("Sheypoor Brain", lambda: _brain_tools(context, workspace.id))
+    brain, notice = optional_integration(
+        "Sheypoor Brain", lambda: _brain_tools(context, workspace.id)
+    )
     if notice:
         notices.append(notice)
     if brain:

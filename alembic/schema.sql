@@ -262,8 +262,16 @@ CREATE TABLE incidents (
   last_detected_at timestamptz NOT NULL,
   resolved_at timestamptz,
   hypothesis text NOT NULL DEFAULT '',
-  actions jsonb NOT NULL DEFAULT '[]'::jsonb
+  actions jsonb NOT NULL DEFAULT '[]'::jsonb,
+  task_status text NOT NULL DEFAULT 'open'
+    CHECK (task_status IN ('open', 'handed_off', 'dismissed')),
+  assignee text NOT NULL DEFAULT '',
+  task_ref text NOT NULL DEFAULT '',
+  task_note text NOT NULL DEFAULT '',
+  handed_off_at timestamptz
 );
+
+CREATE INDEX incidents_open_tasks ON incidents (workspace_id) WHERE task_status = 'open';
 
 CREATE UNIQUE INDEX incidents_open_fingerprint
   ON incidents (workspace_id, fingerprint)
