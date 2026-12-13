@@ -65,6 +65,55 @@ _CLICK_SEND = (
 )
 
 
+_FOCUS_EDITOR = """
+(() => {
+  const editor = document.querySelector("[aria-label='Type a message']");
+  if (!editor) return false;
+  editor.focus();
+  return true;
+})()
+"""
+_CHAT_TITLE = "(document.querySelector(\"[data-tid='chat-title']\") || {}).innerText || ''"
+_CLICK_CHAT = """
+(() => {
+  const wanted = __NAME__;
+  const item = [...document.querySelectorAll("[role='treeitem']")].find(el => {
+    const first = (el.innerText || "").split("\\n").map(line => line.trim()).filter(Boolean)[0] || "";
+    return el.getAttribute("data-item-type") === "chat" && first.toLowerCase() === wanted;
+  });
+  if (!item) return "missing";
+  item.click();
+  return "clicked";
+})()
+"""
+
+
+_LAST_MESSAGE = """
+(() => {
+  const nodes = document.querySelectorAll("[data-tid='chat-pane-message']");
+  const node = nodes[nodes.length - 1];
+  if (!node) return null;
+  const content = node.querySelector("[id^='content-']") || node;
+  return {mine: String(node.className || "").includes("ChatMyMessage"), text: content.innerText || ""};
+})()
+"""
+
+
+def reply_posted(shown: str, body: str) -> bool:
+    """Teams re-wraps whitespace and renders markdown, so compare the start of the plain text."""
+
+    def plain(text: str) -> str:
+        return "".join(ch for ch in text if not ch.isspace() and ch not in "*_`#>~[]()")
+
+    wanted = plain(body)[:60]
+    return bool(wanted) and plain(shown).startswith(wanted)
+
+
+def chat_title_matches(title: object, name: str) -> bool:
+    first = str(title or "").strip().split("\n")[0].strip()
+    return bool(first) and first.casefold() == name.strip().casefold()
+
+
 def _one_copy(draft: str) -> bool:
     """The box holds the reply exactly once (no leftover draft in front of it)."""
     return draft.count(GHOLAM_INTRO) == 1 and _OLD_INTRO not in draft.replace(GHOLAM_INTRO, "")
@@ -176,31 +225,24 @@ class ChromeTeams:
 
     def latest_message(self, name: str) -> dict[str, Any]:
         self._ensure_window()
-        quoted = json.dumps(name)
+        if not self._open_chat(name):
+            return {"id": "", "mine": True, "text": "", "history": []}
         raw = self._eval(
-            f"""
-            (async () => {{
-              const wanted = {quoted};
-              const item = [...document.querySelectorAll("[role='treeitem']")].find(el => {{
-                return el.getAttribute("data-item-type") === "chat"
-                  && (el.innerText || "").trim().split("\\n")[0] === wanted;
-              }});
-              if (!item) return JSON.stringify({{id: "", mine: true, text: ""}});
-              item.click();
-              await new Promise(resolve => setTimeout(resolve, 800));
+            """
+            (async () => {
               const nodes = [...document.querySelectorAll("[data-tid='chat-pane-message']")].slice(-6);
-              if (!nodes.length) return JSON.stringify({{id: "", mine: true, text: "", history: []}});
-              const packed = nodes.map(node => {{
+              if (!nodes.length) return JSON.stringify({id: "", mine: true, text: "", history: []});
+              const packed = nodes.map(node => {
                 const content = node.querySelector("[id^='content-']") || node;
-                return {{
+                return {
                   id: node.getAttribute("data-mid") || "",
                   mine: String(node.className || "").includes("ChatMyMessage"),
                   text: (content.innerText || "").trim().slice(0, 500)
-                }};
-              }});
+                };
+              });
               const last = packed[packed.length - 1];
-              return JSON.stringify({{id: last.id, mine: last.mine, text: last.text, history: packed}});
-            }})()
+              return JSON.stringify({id: last.id, mine: last.mine, text: last.text, history: packed});
+            })()
             """,
             await_promise=True,
         )
@@ -217,28 +259,10 @@ class ChromeTeams:
 
     def send_chat(self, chat_id: str, text: str) -> None:
         self._ensure_window()
-        name = json.dumps(chat_id)
-        opened = self._eval(
-            f"""
-            (async () => {{
-              const wanted = {name}.toLowerCase();
-              const item = [...document.querySelectorAll("[role='treeitem']")].find(el => {{
-                const first = (el.innerText || "").split("\\n").map(line => line.trim()).filter(Boolean)[0] || "";
-                return first.toLowerCase() === wanted;
-              }});
-              if (!item) return "missing";
-              item.click();
-              await new Promise(resolve => setTimeout(resolve, 700));
-              const editor = document.querySelector("[aria-label='Type a message']");
-              if (!editor) return "no-editor";
-              editor.focus();
-              return "ready";
-            }})()
-            """,
-            await_promise=True,
-        )
-        if opened != "ready":
+        if not self._open_chat(chat_id):
             raise IntegrationError(f"No open Teams chat is named {chat_id}.")
+        if not self._eval(_FOCUS_EDITOR):
+            raise IntegrationError(f"The Teams chat {chat_id} has no message box.")
         body = gholam_message(text)
         existing = self._draft_text().strip()
         if existing and not any(intro in existing for intro in _OWN_INTROS):
@@ -258,6 +282,23 @@ class ChromeTeams:
             raise IntegrationError(
                 f"Teams kept the reply as a draft (send button: {clicked}); it was not sent."
             )
+        if not self._wait_for_posted(body):
+            raise IntegrationError(
+                "Teams emptied the message box but the reply never appeared in the chat."
+            )
+
+    def _wait_for_posted(self, body: str, seconds: float = 8.0) -> bool:
+        """An empty box is not proof: confirm the reply is now the newest message of the chat."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            last = self._eval(_LAST_MESSAGE)
+            if not isinstance(last, dict) or not last.get("mine"):
+                time.sleep(0.5)
+                continue
+            if reply_posted(str(last.get("text") or ""), body):
+                return True
+            time.sleep(0.5)
+        return False
 
     def _draft_text(self) -> str:
         return str(
@@ -294,30 +335,54 @@ class ChromeTeams:
         self._cdp("Input.insertText", {"text": body})
 
     def _replace_draft(self, body: str) -> None:
-        for event_type in ("keyDown", "keyUp"):
-            self._cdp(
-                "Input.dispatchKeyEvent",
-                {
-                    "type": event_type,
-                    "key": "a",
-                    "code": "KeyA",
-                    "windowsVirtualKeyCode": 65,
-                    "nativeVirtualKeyCode": 65,
-                    "modifiers": 2,
-                },
-            )
-        for event_type in ("keyDown", "keyUp"):
-            self._cdp(
-                "Input.dispatchKeyEvent",
-                {
-                    "type": event_type,
-                    "key": "Backspace",
-                    "code": "Backspace",
-                    "windowsVirtualKeyCode": 8,
-                    "nativeVirtualKeyCode": 8,
-                },
-            )
+        self._eval(_FOCUS_EDITOR)
+        self._key("a", "KeyA", 65, modifiers=2)
+        self._key("Backspace", "Backspace", 8)
+        # Typing into a box that still holds text would glue the reply to it.
+        if self._draft_text().strip():
+            raise IntegrationError("Teams did not clear the message box, so nothing was typed.")
         self._cdp("Input.insertText", {"text": body})
+
+    def _key(self, key: str, code: str, keycode: int, *, modifiers: int = 0) -> None:
+        for event_type in ("keyDown", "keyUp"):
+            self._cdp(
+                "Input.dispatchKeyEvent",
+                {
+                    "type": event_type,
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": keycode,
+                    "nativeVirtualKeyCode": keycode,
+                    "modifiers": modifiers,
+                },
+            )
+
+    def _open_chat(self, name: str, seconds: float = 6.0) -> bool:
+        """Open the chat and confirm Teams switched to it; never act on another chat."""
+        self._make_visible()
+        clicked = self._eval(_CLICK_CHAT.replace("__NAME__", json.dumps(name.casefold())))
+        if clicked != "clicked":
+            return False
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if chat_title_matches(self._eval(_CHAT_TITLE), name):
+                time.sleep(0.5)  # let the messages of the new chat render
+                return True
+            time.sleep(0.3)
+        raise IntegrationError(
+            f"Teams did not switch to the chat with {name}, so غلام did not read or reply."
+        )
+
+    def _make_visible(self) -> None:
+        # A hidden page (window covered or minimised) ignores clicks and key presses.
+        if self._eval("document.visibilityState") == "visible":
+            return
+        self._cdp("Page.bringToFront", {})
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            if self._eval("document.visibilityState") == "visible":
+                return
+            time.sleep(0.2)
 
     def _ensure_window(self) -> None:
         if _teams_tab() is not None:
@@ -334,6 +399,10 @@ class ChromeTeams:
                 "--no-first-run",
                 "--no-default-browser-check",
                 "--disable-sync",
+                # Keep the page live when another window covers it, so replies still go out.
+                "--disable-backgrounding-occluded-windows",
+                "--disable-renderer-backgrounding",
+                "--disable-background-timer-throttling",
                 "https://teams.cloud.microsoft/",
             ],
             stdout=subprocess.DEVNULL,

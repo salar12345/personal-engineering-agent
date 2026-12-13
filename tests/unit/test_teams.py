@@ -375,6 +375,7 @@ def test_send_clears_an_old_draft_and_uses_the_current_send_button(monkeypatch: 
     class Window(ChromeTeams):
         def __init__(self, button: str) -> None:
             self.draft = GHOLAM_INTRO + "\nan old reply that was never sent"
+            self.posted = GHOLAM_INTRO + "  \n the deploy is fine"
             self.button = button
             self.keys: list[str] = []
 
@@ -382,8 +383,16 @@ def test_send_clears_an_old_draft_and_uses_the_current_send_button(monkeypatch: 
             return None
 
         def _eval(self, expression: str, *, await_promise: bool = False) -> Any:
+            if expression == "document.visibilityState":
+                return "visible"
             if "item.click()" in expression:
-                return "ready"
+                return "clicked"
+            if expression is chrome_ui._CHAT_TITLE:
+                return "Nima"
+            if expression is chrome_ui._FOCUS_EDITOR:
+                return True
+            if expression is chrome_ui._LAST_MESSAGE:
+                return {"mine": True, "text": self.posted}
             if expression is chrome_ui._CLICK_SEND:
                 if self.button == "sent":
                     self.draft = ""
@@ -412,10 +421,69 @@ def test_send_clears_an_old_draft_and_uses_the_current_send_button(monkeypatch: 
         yours.send_chat("Nima", "the deploy is fine")
     assert yours.draft == "half-written answer of my own"
 
+    vanished = Window("sent")
+    vanished.posted = "an older message"
+    monkeypatch.setattr(chrome_ui.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(ChromeTeams, "_wait_for_posted", lambda self, body, seconds=0.01: ChromeTeams._wait_for_posted.__wrapped__(self, body, seconds) if hasattr(ChromeTeams._wait_for_posted, "__wrapped__") else False)
+    with pytest.raises(Exception, match="never appeared"):
+        vanished.send_chat("Nima", "the deploy is fine")
+
     stuck = Window("missing")
     monkeypatch.setattr(ChromeTeams, "_wait_for_empty_draft", lambda self, seconds=4.0: False)
     with pytest.raises(Exception, match="kept the reply as a draft"):
         stuck.send_chat("Nima", "the deploy is fine")
+
+
+def test_the_agent_never_acts_on_a_chat_teams_did_not_switch_to(monkeypatch: Any) -> None:
+    from engineering_agent.integrations.teams import chrome_ui
+    from engineering_agent.integrations.teams.chrome_ui import (
+        ChromeTeams,
+        chat_title_matches,
+        reply_posted,
+    )
+
+    assert reply_posted("intro\n\nthe **deploy**\xa0is fine", "intro\nthe deploy is fine")
+    assert not reply_posted("an older message", "intro\nthe deploy is fine")
+    assert chat_title_matches("Reza Jokar\n3", "reza jokar")
+    assert not chat_title_matches("Amir Tayefeh", "Reza Jokar")
+    assert not chat_title_matches("", "Reza Jokar")
+
+    class Window(ChromeTeams):
+        def __init__(self) -> None:
+            self.visible = "hidden"
+            self.calls: list[str] = []
+            self.draft = ""
+
+        def _ensure_window(self) -> None:
+            return None
+
+        def _cdp(self, method: str, params: dict[str, Any], *, websocket_url: str | None = None) -> dict[str, Any]:
+            self.calls.append(method)
+            if method == "Page.bringToFront":
+                self.visible = "visible"
+            return {}
+
+        def _eval(self, expression: str, *, await_promise: bool = False) -> Any:
+            if expression == "document.visibilityState":
+                return self.visible
+            if "item.click()" in expression:
+                return "clicked"
+            if expression is chrome_ui._CHAT_TITLE:
+                return "Amir Tayefeh"
+            return self.draft
+
+    monkeypatch.setattr(chrome_ui.time, "sleep", lambda seconds: None)
+    window = Window()
+    with pytest.raises(Exception, match="did not switch"):
+        window._open_chat("Reza Jokar", seconds=0.01)
+    assert window.calls == ["Page.bringToFront"]
+    with pytest.raises(Exception, match="did not switch"):
+        window.send_chat("Reza Jokar", "hello")
+
+    window.draft = "left over"
+    with pytest.raises(Exception, match="did not clear"):
+        window._replace_draft("hello")
+    assert "Input.insertText" not in window.calls
 
 
 def test_a_failed_private_reply_is_retried_then_handed_back(monkeypatch: Any, tmp_path: Path) -> None:
