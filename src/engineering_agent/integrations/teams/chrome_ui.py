@@ -41,6 +41,35 @@ SECTION_NAMES = {
 }
 
 
+# Teams renames these from time to time; the first one that exists is clicked.
+SEND_BUTTON_IDS = ("newMessageCommands-send", "sendMessageCommands-send")
+_CLICK_SEND = (
+    """
+    (() => {
+      const ids = __SEND_IDS__;
+      let button = ids.map(id => document.querySelector(`[data-tid='${id}']`)).find(Boolean);
+      if (!button) {
+        const editor = document.querySelector("[aria-label='Type a message']");
+        let box = editor;
+        for (let i = 0; i < 10 && box && !button; i++) {
+          box = box.parentElement;
+          button = box && box.querySelector("button[aria-label='Send'], button[title='Send']");
+        }
+      }
+      if (!button) return "missing";
+      if (button.disabled || button.getAttribute("aria-disabled") === "true") return "disabled";
+      button.click();
+      return "sent";
+    })()
+    """.replace("__SEND_IDS__", json.dumps(list(SEND_BUTTON_IDS)))
+)
+
+
+def _one_copy(draft: str) -> bool:
+    """The box holds the reply exactly once (no leftover draft in front of it)."""
+    return draft.count(GHOLAM_INTRO) == 1 and _OLD_INTRO not in draft.replace(GHOLAM_INTRO, "")
+
+
 GHOLAM_INTRO = "من غلام سالار هستم"
 _OLD_INTRO = "من غلام هستم"
 _OWN_INTROS = (GHOLAM_INTRO, _OLD_INTRO)
@@ -129,7 +158,8 @@ class ChromeTeams:
                   .map(id => document.getElementById(id))
                   .find(node => node && (node.innerText || "").trim() === name);
                 const weight = nameNode ? Number(getComputedStyle(nameNode).fontWeight) : 400;
-                return {name, group: labels.includes("Group chat"), unread: weight >= 600};
+                const flagged = labels.includes("Unread message");
+                return {name, group: labels.includes("Group chat"), unread: flagged || weight >= 600};
               }))
             """
         )
@@ -210,8 +240,27 @@ class ChromeTeams:
         if opened != "ready":
             raise IntegrationError(f"No open Teams chat is named {chat_id}.")
         body = gholam_message(text)
-        self._insert_message(body)
-        confirmed = str(
+        existing = self._draft_text().strip()
+        if existing and not any(intro in existing for intro in _OWN_INTROS):
+            raise IntegrationError(
+                "You have an unsent draft in this chat; غلام left it alone and did not reply."
+            )
+        # Start from an empty box so a draft left by an earlier attempt is never sent with it.
+        self._replace_draft(body)
+        if not _one_copy(self._draft_text()):
+            self._replace_draft(body.replace("\n", " "))
+        if not _one_copy(self._draft_text()):
+            raise IntegrationError("Teams did not accept the message text.")
+        clicked = self._eval(_CLICK_SEND)
+        if clicked != "sent":
+            self._press_enter()
+        if not self._wait_for_empty_draft():
+            raise IntegrationError(
+                f"Teams kept the reply as a draft (send button: {clicked}); it was not sent."
+            )
+
+    def _draft_text(self) -> str:
+        return str(
             self._eval(
                 """
                 (document.querySelector("[aria-label='Type a message']") || {}).innerText || ""
@@ -219,30 +268,27 @@ class ChromeTeams:
             )
             or ""
         )
-        if GHOLAM_INTRO not in confirmed:
-            self._replace_draft(body.replace("\n", " "))
-            confirmed = str(
-                self._eval(
-                    """
-                    (document.querySelector("[aria-label='Type a message']") || {}).innerText || ""
-                    """
-                )
-                or ""
-            )
-        if GHOLAM_INTRO not in confirmed:
-            raise IntegrationError("Teams did not accept the message text.")
-        sent = self._eval(
-            """
-            (() => {
-              const button = document.querySelector("[data-tid='sendMessageCommands-send']");
-              if (!button) return "no-send";
-              button.click();
-              return "sent";
-            })()
-            """
-        )
-        if sent != "sent":
-            raise IntegrationError("Teams did not show a send button.")
+
+    def _wait_for_empty_draft(self, seconds: float = 4.0) -> bool:
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            if GHOLAM_INTRO not in self._draft_text():
+                return True
+            time.sleep(0.4)
+        return False
+
+    def _press_enter(self) -> None:
+        for event_type in ("keyDown", "keyUp"):
+            params: dict[str, Any] = {
+                "type": event_type,
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+            }
+            if event_type == "keyDown":
+                params["text"] = "\r"
+            self._cdp("Input.dispatchKeyEvent", params)
 
     def _insert_message(self, body: str) -> None:
         self._cdp("Input.insertText", {"text": body})

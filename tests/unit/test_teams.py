@@ -8,6 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from engineering_agent.api.app import Runtime, create_app
@@ -361,3 +362,107 @@ def test_teams_page_shows_the_sign_in_code() -> None:
     assert "private chat" in page.text
     status = client.get("/v1/teams", headers={"Authorization": "Bearer local-token"})
     assert status.json()["user_code"] == "ABCD2345"
+
+
+def test_send_clears_an_old_draft_and_uses_the_current_send_button(monkeypatch: Any, tmp_path: Path) -> None:
+    from engineering_agent.integrations.teams import chrome_ui
+    from engineering_agent.integrations.teams.chrome_ui import GHOLAM_INTRO, ChromeTeams, _one_copy
+
+    assert '"newMessageCommands-send"' in chrome_ui._CLICK_SEND
+    assert _one_copy(GHOLAM_INTRO + "\nhello")
+    assert not _one_copy(GHOLAM_INTRO + "\nold" + GHOLAM_INTRO + "\nhello")
+
+    class Window(ChromeTeams):
+        def __init__(self, button: str) -> None:
+            self.draft = GHOLAM_INTRO + "\nan old reply that was never sent"
+            self.button = button
+            self.keys: list[str] = []
+
+        def _ensure_window(self) -> None:
+            return None
+
+        def _eval(self, expression: str, *, await_promise: bool = False) -> Any:
+            if "item.click()" in expression:
+                return "ready"
+            if expression is chrome_ui._CLICK_SEND:
+                if self.button == "sent":
+                    self.draft = ""
+                return self.button
+            return self.draft
+
+        def _replace_draft(self, body: str) -> None:
+            self.draft = body
+
+        def _press_enter(self) -> None:
+            self.keys.append("Enter")
+            if self.button == "missing-enter-works":
+                self.draft = ""
+
+    sent = Window("sent")
+    sent.send_chat("Nima", "the deploy is fine")
+    assert sent.draft == "" and sent.keys == []
+
+    by_enter = Window("missing-enter-works")
+    by_enter.send_chat("Nima", "the deploy is fine")
+    assert by_enter.keys == ["Enter"]
+
+    yours = Window("sent")
+    yours.draft = "half-written answer of my own"
+    with pytest.raises(Exception, match="unsent draft"):
+        yours.send_chat("Nima", "the deploy is fine")
+    assert yours.draft == "half-written answer of my own"
+
+    stuck = Window("missing")
+    monkeypatch.setattr(ChromeTeams, "_wait_for_empty_draft", lambda self, seconds=4.0: False)
+    with pytest.raises(Exception, match="kept the reply as a draft"):
+        stuck.send_chat("Nima", "the deploy is fine")
+
+
+def test_a_failed_private_reply_is_retried_then_handed_back(monkeypatch: Any, tmp_path: Path) -> None:
+    import json as _json
+
+    from engineering_agent import teams_loop
+    from engineering_agent.core.errors import IntegrationError
+
+    state_path = tmp_path / "teams-state.json"
+    state_path.write_text(_json.dumps({"private_seeded": True}), encoding="utf-8")
+
+    class Window:
+        unread = True
+        fail = True
+        sent: list[tuple[str, str]] = []
+
+        def __init__(self, _profile: Path) -> None:
+            pass
+
+        def private_chats(self) -> list[dict[str, Any]]:
+            return [{"name": "Nima", "unread": Window.unread}]
+
+        def latest_message(self, name: str) -> dict[str, Any]:
+            Window.unread = False  # opening the chat marks it read in Teams
+            return {"id": "m1", "mine": False, "text": "Is serp down?", "history": []}
+
+        def send_chat(self, name: str, text: str) -> None:
+            if Window.fail:
+                raise IntegrationError("Teams kept the reply as a draft")
+            Window.sent.append((name, text))
+
+    monkeypatch.setattr("engineering_agent.integrations.teams.chrome_ui.ChromeTeams", Window)
+    answer = lambda _text: "serp is up"  # noqa: E731
+    first = teams_loop._watch_private_chats(answer, state_path, lambda _detail: None)
+    assert "will try again" in first
+    Window.fail = False
+    second = teams_loop._watch_private_chats(answer, state_path, lambda _detail: None)
+    assert second == "غلام answered a private message from Nima."
+    assert Window.sent and Window.sent[0][0] == "Nima"
+    assert _json.loads(state_path.read_text())["private_pending"] == {}
+
+    Window.sent.clear()
+    Window.unread, Window.fail = True, True
+    state_path.write_text(_json.dumps({"private_seeded": True}), encoding="utf-8")
+    for _ in range(2):
+        assert "will try again" in teams_loop._watch_private_chats(answer, state_path, lambda _d: None)
+    last = teams_loop._watch_private_chats(answer, state_path, lambda _d: None)
+    assert "after 3 attempts" in last and "answer this message yourself" in last
+    assert teams_loop._watch_private_chats(answer, state_path, lambda _d: None).startswith("غلام is watching")
+    assert Window.sent == []

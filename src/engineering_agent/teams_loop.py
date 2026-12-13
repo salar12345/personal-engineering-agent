@@ -245,7 +245,7 @@ def _loop(
                 with lock:
                     status["detail"] = CHANNELS_BLOCKED
         except Exception as exc:
-            log.warning("teams_cycle_failed", error=type(exc).__name__)
+            log.warning("teams_cycle_failed", error=type(exc).__name__, reason=str(exc)[:200])
             with lock:
                 status["detail"] = "Teams check failed. It will try again."
         _pause(state_path, 20)
@@ -304,23 +304,20 @@ def _watch_private_chats(
             "غلام is watching private chats. A new private message is answered automatically. "
             "Team channels are left alone."
         )
-    for chat in chats:
-        name = str(chat["name"])
-        if name not in unread_names:
-            continue
-        if not should_answer_private(
-            first_run=False,
-            unread=True,
-            ignored=name in ignored,
-            mine=False,
-            message_id="pending",
-            seen=set(),
-            text="",
-        ):
-            continue
+    pending = _pending(state)
+    names = [str(chat["name"]) for chat in chats]
+    candidates = [name for name in names if name in unread_names and name not in ignored]
+    candidates += [name for name in pending if name not in candidates]
+    for name in candidates:
         latest = window.latest_message(name)
         message_id = str(latest.get("id") or "")
         text = str(latest.get("text") or "")
+        waiting = pending.get(name)
+        if waiting and (bool(latest.get("mine")) or not message_id):
+            # Someone (you) already answered in this chat, or it is gone: stop retrying.
+            pending.pop(name, None)
+            _save_private(state_path, state, seen, pending)
+            continue
         if not text.strip() or not should_answer_private(
             first_run=False,
             unread=True,
@@ -332,22 +329,69 @@ def _watch_private_chats(
         ):
             if message_id:
                 seen.add(message_id)
+            pending.pop(name, None)
             continue
+        attempts = int(waiting["attempts"]) if waiting and waiting.get("id") == message_id else 0
         progress(f"غلام is answering {name}.")
-        reply = gholam_message(answer(_colleague_request(name, text, latest.get("history"))))
-        window.send_chat(name, reply)
+        try:
+            reply = gholam_message(answer(_colleague_request(name, text, latest.get("history"))))
+            window.send_chat(name, reply)
+        except Exception as exc:
+            attempts += 1
+            reason = str(exc)[:200] or type(exc).__name__
+            log.warning(
+                "gholam_private_reply_failed",
+                error=type(exc).__name__,
+                reason=reason,
+                attempt=attempts,
+            )
+            if attempts >= MAX_REPLY_ATTEMPTS:
+                pending.pop(name, None)
+                seen.add(message_id)
+                _save_private(state_path, state, seen, pending)
+                return (
+                    f"غلام could not answer {name} after {attempts} attempts ({reason}). "
+                    "Please answer this message yourself."
+                )
+            pending[name] = {"id": message_id, "attempts": attempts}
+            _save_private(state_path, state, seen, pending)
+            return f"غلام could not answer {name} yet ({reason}). It will try again."
         seen.add(message_id)
-        state["private_seen"] = list(seen)[-500:]
-        _write_state(state_path, state)
+        pending.pop(name, None)
+        _save_private(state_path, state, seen, pending)
         log.info("gholam_private_reply")
         return f"غلام answered a private message from {name}."
     state["ignored_unread"] = sorted(name for name in ignored if name in unread_names)
-    state["private_seen"] = list(seen)[-500:]
-    _write_state(state_path, state)
+    _save_private(state_path, state, seen, pending)
     return (
         "غلام is watching private chats. A new private message is answered automatically. "
         "Team channels are left alone."
     )
+
+
+MAX_REPLY_ATTEMPTS = 3
+
+
+def _pending(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = state.get("private_pending")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(name): {"id": str(item.get("id") or ""), "attempts": int(item.get("attempts") or 0)}
+        for name, item in raw.items()
+        if isinstance(item, dict)
+    }
+
+
+def _save_private(
+    state_path: Path,
+    state: dict[str, Any],
+    seen: set[str],
+    pending: dict[str, dict[str, Any]],
+) -> None:
+    state["private_seen"] = list(seen)[-500:]
+    state["private_pending"] = pending
+    _write_state(state_path, state)
 
 
 def _sign_in(
