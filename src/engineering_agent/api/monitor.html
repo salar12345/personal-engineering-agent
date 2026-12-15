@@ -56,6 +56,17 @@
     .task .error { color: var(--high); margin: 0; }
     .pill { font-size: 12px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--line); margin-left: 6px; }
     .pill.waiting { color: var(--high); border-color: var(--high); }
+    .work { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 8px; }
+    .work h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 0 0 4px; }
+    .job { padding: 6px 0; border-bottom: 1px dashed var(--line); font-size: 14px; }
+    .job:last-child { border-bottom: 0; }
+    .job p { margin: 2px 0; overflow-wrap: anywhere; }
+    .pill.running { color: var(--medium); border-color: var(--medium); }
+    .pill.done { color: var(--low); border-color: var(--low); }
+    .pill.failed { color: var(--high); border-color: var(--high); }
+    button.primary { background: var(--ink); color: var(--card); border-color: var(--ink); }
+    button:disabled { opacity: 0.55; cursor: default; }
+    .notice { color: var(--high); font-size: 13px; margin: 6px 0 0; }
   </style>
 </head>
 <body>
@@ -92,7 +103,7 @@
     const OTHER = "(no service)";
     const RANK = {critical: 0, high: 1, medium: 2, low: 3, info: 4};
     const $ = (selector) => document.querySelector(selector);
-    const state = {enabled: true, schedule: {}, incidents: [], reports: [], selected: decodeURIComponent(location.hash.slice(1))};
+    const state = {enabled: true, schedule: {}, incidents: [], reports: [], actions: [], people: new Map(), selected: decodeURIComponent(location.hash.slice(1))};
 
     function el(tag, props = {}, ...children) {
       const node = Object.assign(document.createElement(tag), props);
@@ -142,6 +153,12 @@
       }
     }
 
+    function busyTyping() {
+      const active = document.activeElement;
+      if (active && /^(INPUT|TEXTAREA)$/.test(active.tagName) && active.closest("form")) return true;
+      return [...document.querySelectorAll(".task form")].some((form) => !form.hidden && [...form.elements].some((field) => field.value));
+    }
+
     function inScope(item) {
       return state.selected === ALL || serviceOf(item) === state.selected;
     }
@@ -168,6 +185,64 @@
       await load();
     }
 
+    async function post(url, payload) {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(payload || {}),
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.detail || "The request failed.");
+      return body;
+    }
+
+    let peopleQuery = null;
+    async function findDevelopers(query) {
+      const wanted = query.trim();
+      if (wanted === peopleQuery) return;
+      peopleQuery = wanted;
+      const response = await fetch("/v1/monitoring/developers?query=" + encodeURIComponent(wanted));
+      if (!response.ok || peopleQuery !== wanted) return;
+      const people = await response.json();
+      for (const person of people) {
+        state.people.set(person.display_name.toLowerCase(), person);
+        state.people.set(person.name.toLowerCase(), person);
+      }
+      $("#developers").replaceChildren(...people.map((person) => el("option", {value: person.display_name, label: person.name})));
+    }
+
+    const openReports = new Set();
+    const JOB_NAMES = {handoff: "Hand off", investigate: "Investigation", resolve: "Fix"};
+    const JOB_STATES = {running: "running…", done: "done", no_change: "no change", failed: "failed"};
+
+    function workPanel(item) {
+      const jobs = state.actions.filter((job) => job.incident_id === item.id).slice(0, 6);
+      if (!jobs.length) return null;
+      const panel = el("div", {className: "work"}, el("h3", {textContent: "Agent work"}));
+      for (const job of jobs) {
+        const tone = job.status === "running" ? "running" : job.status === "failed" ? "failed" : "done";
+        const head = el("div", {className: "row"},
+          el("span", {}, el("strong", {textContent: JOB_NAMES[job.kind] || job.kind}), el("span", {className: "pill " + tone, textContent: JOB_STATES[job.status] || job.status})),
+          el("span", {className: "muted", textContent: when(job.finished_at || job.created_at)}));
+        const row = el("div", {className: "job"}, head, el("p", {textContent: job.summary || ""}));
+        const links = el("div", {className: "actions"});
+        if (job.link) {
+          const label = job.kind === "resolve" ? "Open merge request" : job.kind === "handoff" ? "Open Jira task" : "Open link";
+          links.append(el("a", {href: job.link, target: "_blank", rel: "noopener", textContent: label}));
+        }
+        if (job.branch) links.append(el("span", {className: "muted"}, "branch ", el("code", {textContent: job.branch})));
+        if (links.childElementCount) row.append(links);
+        if (job.result) {
+          const more = el("details", {open: openReports.has(job.id)},
+            el("summary", {className: "muted", textContent: job.kind === "resolve" ? "What the agent changed" : "Full report"}), markdown(job.result));
+          more.addEventListener("toggle", () => (more.open ? openReports.add(job.id) : openReports.delete(job.id)));
+          row.append(more);
+        }
+        panel.append(row);
+      }
+      return panel;
+    }
+
     function refNode(ref) {
       if (/^https?:\/\//.test(ref)) return el("a", {href: ref, target: "_blank", rel: "noopener", textContent: ref});
       return el("span", {textContent: ref});
@@ -185,24 +260,39 @@
       if (status === "open") {
         box.append(el("strong", {textContent: "Task: waiting for a developer"}));
         const form = el("form", {hidden: true});
-        const assignee = el("input", {name: "assignee", placeholder: "Developer", required: true, autocomplete: "off"});
+        const assignee = el("input", {name: "assignee", placeholder: "Developer (type to search Jira)", required: true, autocomplete: "off"});
         assignee.setAttribute("list", "developers");
-        const ref = el("input", {name: "ref", placeholder: "Jira key or link (optional)"});
-        const note = el("textarea", {name: "note", rows: 2, placeholder: "Note for the handoff (optional)"});
+        assignee.addEventListener("input", () => findDevelopers(assignee.value));
+        const note = el("textarea", {name: "note", rows: 2, placeholder: "Note for the developer (optional)"});
         const error = el("p", {className: "error"});
-        const save = el("button", {type: "submit", textContent: "Hand off"});
-        form.append(assignee, ref, note, el("div", {className: "actions"}, save), error);
+        const save = el("button", {type: "submit", className: "primary", textContent: "Create Jira task"});
+        form.append(assignee, note, el("div", {className: "actions"}, save), error,
+          el("p", {className: "muted", style: "margin:0;font-size:13px", textContent: "Creates a Task in Jira assigned to this developer, with the incident, its report and the agent's investigation."}));
         form.addEventListener("submit", async (event) => {
           event.preventDefault();
+          const typed = assignee.value.trim();
+          const person = state.people.get(typed.toLowerCase());
+          if (!person) {
+            error.textContent = "Pick a developer from the Jira list.";
+            await findDevelopers(typed);
+            return;
+          }
           save.disabled = true;
+          save.textContent = "Creating…";
+          error.textContent = "";
           try {
-            await saveTask(item, {status: "handed_off", assignee: assignee.value, ref: ref.value, note: note.value});
+            await post("/v1/monitoring/incidents/" + item.id + "/handoff", {developer: person.name, display_name: person.display_name, note: note.value});
+            form.reset();
+            form.hidden = true;
+            document.activeElement?.blur();
+            await load();
           } catch (problem) {
             error.textContent = problem.message;
             save.disabled = false;
+            save.textContent = "Create Jira task";
           }
         });
-        button("Hand off to a developer", () => { form.hidden = !form.hidden; if (!form.hidden) assignee.focus(); });
+        button("Hand off to a developer", () => { form.hidden = !form.hidden; if (!form.hidden) { assignee.focus(); findDevelopers(""); } });
         button("Dismiss", async () => {
           if (confirm("Dismiss this task? It will no longer wait for a developer.")) await saveTask(item, {status: "dismissed"});
         });
@@ -331,7 +421,7 @@
       const head = el("div", {className: "row"},
         el("span", {className: "tag sev-" + item.severity, textContent: item.severity + " · " + serviceOf(item)}),
         el("span", {className: "muted", textContent: "incident " + item.status + " · " + when(item.first_detected_at)}));
-      return el("article", {className: "card"}, head, ...describe(item), taskBlock(item));
+      return el("article", {className: "card"}, head, ...describe(item), workPanel(item), taskBlock(item));
     }
 
     function incidentCard(item) {
@@ -350,13 +440,42 @@
         detail.hidden = false;
       });
       actions.append(open);
-      for (const [status, label] of [["investigating", "Investigating"], ["resolved", "Resolve"]]) {
-        if (item.status === status) continue;
-        const button = el("button", {type: "button", textContent: label});
-        button.addEventListener("click", () => setStatus(item, status));
-        actions.append(button);
+      const running = (kind) => state.actions.some((job) => job.incident_id === item.id && job.kind === kind && job.status === "running");
+      const notice = el("p", {className: "notice"});
+      const agentButton = (kind, label, busy, question) => {
+        const node = el("button", {type: "button", textContent: running(kind) ? busy : label, disabled: running(kind)});
+        node.title = kind === "investigate"
+          ? "The agent reads Sentry, Graylog, Grafana and the service's code, then writes what it found."
+          : "The agent edits a fresh clone of the service on a new branch, commits, and pushes that branch. It never pushes main or master.";
+        node.addEventListener("click", async () => {
+          if (question && !confirm(question)) return;
+          node.disabled = true;
+          node.textContent = busy;
+          notice.textContent = "";
+          try {
+            await post("/v1/monitoring/incidents/" + item.id + "/" + kind);
+            await load();
+          } catch (problem) {
+            notice.textContent = problem.message;
+            node.disabled = false;
+            node.textContent = label;
+          }
+        });
+        actions.append(node);
+      };
+      agentButton("investigate", "Investigate", "Investigating…");
+      agentButton("resolve", "Resolve", "Fixing…", "Let the agent change the code of " + serviceOf(item) + ", commit it, and push a new branch to git? It will not merge or touch main.");
+      if (item.status !== "resolved") {
+        const done = el("button", {type: "button", textContent: "Mark resolved"});
+        done.addEventListener("click", () => setStatus(item, "resolved"));
+        actions.append(done);
+      } else {
+        const reopen = el("button", {type: "button", textContent: "Reopen"});
+        reopen.addEventListener("click", () => setStatus(item, "reopened"));
+        actions.append(reopen);
       }
-      return el("article", {className: "card" + (isOpen(item) ? "" : " resolved")}, head, ...body, meta, actions, detail,
+      return el("article", {className: "card" + (isOpen(item) ? "" : " resolved")}, head, ...body, meta, actions, notice, detail,
+        workPanel(item),
         taskOpen(item) ? el("p", {}, el("span", {className: "pill waiting", textContent: "task waiting for a developer"})) : taskBlock(item));
     }
 
@@ -382,8 +501,6 @@
         .sort((a, b) => (RANK[a.severity] ?? 9) - (RANK[b.severity] ?? 9) || String(a.first_detected_at).localeCompare(String(b.first_detected_at)));
       $("#tasks-title").textContent = "Waiting for a developer — " + name + " (" + waiting.length + ")";
       $("#tasks").replaceChildren(...(waiting.length ? waiting.map(taskRow) : [el("p", {className: "muted", textContent: "Every task has been handed to a developer."})]));
-      const developers = [...new Set(state.incidents.map((item) => item.assignee).filter(Boolean))].sort();
-      $("#developers").replaceChildren(...developers.map((value) => el("option", {value})));
       const incidents = state.incidents
         .filter(inScope)
         .filter((item) => showResolved || visible(item))
@@ -395,9 +512,11 @@
 
     async function load() {
       const json = (url) => fetch(url).then((response) => response.json());
-      const [schedule, incidents, reports, runs] = await Promise.all([
+      const [schedule, incidents, reports, runs, actions] = await Promise.all([
         json("/v1/monitoring"), json("/v1/monitoring/incidents"), json("/v1/monitoring/reports"), json("/v1/monitoring/runs"),
+        json("/v1/monitoring/actions").catch(() => []),
       ]);
+      state.actions = Array.isArray(actions) ? actions : [];
       state.schedule = schedule;
       state.enabled = Boolean(schedule.enabled);
       state.incidents = Array.isArray(incidents) ? incidents : [];
@@ -414,7 +533,14 @@
           el("p", {textContent: item.summary || ""}),
           errors ? el("p", {className: "sev-high", textContent: errors}) : null);
       }));
-      render();
+      // Do not redraw under someone typing a hand-off; draw once they leave the field.
+      if (busyTyping()) {
+        document.addEventListener("focusout", () => setTimeout(() => { if (!busyTyping()) render(); }, 0), {once: true});
+      } else {
+        render();
+      }
+      clearTimeout(state.poll);
+      if (state.actions.some((job) => job.status === "running")) state.poll = setTimeout(load, 5000);
     }
 
     $("#toggle").addEventListener("click", async () => {

@@ -9,7 +9,9 @@ from pathlib import Path
 from engineering_agent.core.errors import PolicyError
 from engineering_agent.core.redaction import cap_text, redact_text
 
-ALLOWED_GIT = frozenset({"status", "diff", "checkout", "add", "commit", "push", "clone", "fetch"})
+ALLOWED_GIT = frozenset(
+    {"status", "diff", "checkout", "add", "commit", "push", "clone", "fetch", "rev-parse"}
+)
 ALLOWED_PROGRAMS = frozenset({"git", "pytest", "ruff", "mypy"})
 DEFAULT_BRANCHES = frozenset({"main", "master"})
 SECRET_ENV = ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTHORIZATION")

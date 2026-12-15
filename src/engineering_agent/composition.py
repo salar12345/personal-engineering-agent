@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
@@ -17,6 +17,11 @@ from engineering_agent.api.app import Runtime, create_app
 from engineering_agent.application.browser_chat import BrowserChat
 from engineering_agent.application.chat import ChatSession, chat_prompt
 from engineering_agent.application.commands import CommandRunner
+from engineering_agent.application.incident_actions import (
+    IncidentWorkbench,
+    RepoTarget,
+    pick_repository,
+)
 from engineering_agent.application.knowledge import HashEmbedder
 from engineering_agent.application.services import (
     KnowledgeService,
@@ -71,6 +76,7 @@ from engineering_agent.llm.port import LLMPort
 from engineering_agent.llm.xai_responses import XAIResponsesAdapter
 from engineering_agent.orchestration.runner import Runner
 from engineering_agent.persistence.orm import ProviderRow, UserRow
+from engineering_agent.persistence.repositories.monitoring import MonitorRepository
 from engineering_agent.persistence.repositories.tasks import SqlTaskStore
 from engineering_agent.persistence.session import make_engine, make_session_factory, unit_of_work
 from engineering_agent.secrets.cipher import Cipher
@@ -81,6 +87,7 @@ from engineering_agent.tools.jira_tools import jira_tools
 from engineering_agent.tools.observability import observability_tools
 from engineering_agent.tools.port import Tool, WorkspaceContext
 from engineering_agent.tools.registry import select_tools
+from engineering_agent.tools.repo_tools import REPO_EDIT, repo_tools
 from engineering_agent.tools.teams_tools import teams_tools
 from engineering_agent.tools.worktree import worktree_tools
 from engineering_agent.worker.loop import claim_next, reclaim_stale
@@ -218,6 +225,7 @@ def build_api(settings: Settings | None = None) -> FastAPI:
             token = resolved.paths.api_token.read_text(encoding="utf-8").strip() or token
         return create_app(Runtime(settings=resolved, token=token))
     teams_status, teams_watching = _start_teams(context)
+    monitor = _start_monitor(context)
     return create_app(
         Runtime(
             settings=context.settings,
@@ -226,7 +234,8 @@ def build_api(settings: Settings | None = None) -> FastAPI:
             finish_git=lambda otp: _finish_git(context, otp),
             teams_status=teams_status,
             teams_watching=teams_watching,
-            monitor=_start_monitor(context),
+            monitor=monitor,
+            incident_actions=_start_incident_actions(context),
         )
     )
 
@@ -825,10 +834,7 @@ def _start_monitor(context: AppContext) -> Any:
             time.sleep(60)
 
     def active() -> WorkspaceView:
-        raw = read_active_workspace(context.settings.paths.active_workspace_file)
-        if raw is None:
-            raise NotFound("no active workspace")
-        return context.workspaces.require_active(UUID(raw))
+        return _active_workspace(context)
 
     def monitored(workspace_id: UUID) -> list[str]:
         try:
@@ -852,6 +858,109 @@ def _start_monitor(context: AppContext) -> Any:
         lambda workspace_id, run_id: execute_monitor_run(context, workspace_id, run_id),
         monitored,
     )
+
+
+def _active_workspace(context: AppContext) -> WorkspaceView:
+    raw = read_active_workspace(context.settings.paths.active_workspace_file)
+    if raw is None:
+        raise NotFound("no active workspace")
+    return context.workspaces.require_active(UUID(raw))
+
+
+def _start_incident_actions(context: AppContext) -> IncidentWorkbench:
+    """The incident page's Hand off, Investigate and Resolve buttons."""
+    workbench = IncidentWorkbench(
+        context.session_factory,
+        lambda: _active_workspace(context),
+        tracker=lambda workspace_id: _jira_client(context, workspace_id),
+        repository=lambda workspace_id, service: _service_repository(
+            context, workspace_id, service
+        ),
+        open_conversation=lambda workspace, tools, prompt, rounds, writable, final: (
+            _incident_conversation(context, workspace, tools, prompt, rounds, writable, final)
+        ),
+        repo_tools=lambda path, writable: repo_tools(path, writable=writable),
+        work_root=lambda workspace_id: context.settings.paths.worktree_root(str(workspace_id))
+        / "incidents",
+        commands=command_runner(),
+    )
+    workbench.recover()
+    return workbench
+
+
+def _incident_conversation(
+    context: AppContext,
+    workspace: WorkspaceView,
+    extra: Sequence[Tool],
+    prompt: str,
+    rounds: int,
+    writable: bool,
+    final: str,
+) -> ChatSession:
+    """The engineer's model with read-only monitoring tools plus the checkout's tools."""
+    model = assigned_model(context, workspace.id, Role.engineer)
+    monitoring, _notices = _tools_for(context, workspace, Role.devops, {})
+    tools = [tool for tool in monitoring if tool.permission == Permission.read] + list(extra)
+    return ChatSession(
+        llm=build_llm(context, workspace.id, model),
+        model=model,
+        tools=tools,
+        system_prompt=prompt,
+        workspace=WorkspaceContext(
+            workspace_id=workspace.id,
+            data_dir=str(context.settings.paths.workspace_dir(str(workspace.id))),
+            binding={},
+        ),
+        role_ceiling=Permission.write if writable else Permission.read,
+        workspace_ceiling=workspace.permission_ceiling,
+        # Only edits inside the throwaway clone are approved; the operator asked for them.
+        approver=lambda name, _arguments: writable and name == REPO_EDIT,
+        final_instruction=final,
+        rounds=rounds,
+    )
+
+
+def _service_repository(
+    context: AppContext, workspace_id: UUID, service: str
+) -> RepoTarget | None:
+    """The allowlisted repository of a monitored service, reached over SSH when configured."""
+    if not service:
+        return None
+    with unit_of_work(context.session_factory, workspace_id=workspace_id) as session:
+        rows = (
+            session.execute(
+                text(
+                    """
+                    SELECT allowances.external_id, allowances.clone_url,
+                           integrations.base_url, integrations.settings
+                    FROM repository_allowances AS allowances
+                    JOIN integrations ON integrations.id = allowances.integration_id
+                    WHERE allowances.workspace_id = :workspace_id AND allowances.enabled
+                      AND integrations.status = 'active'
+                      AND integrations.kind IN ('gitlab', 'github')
+                    """
+                ),
+                {"workspace_id": workspace_id},
+            )
+            .mappings()
+            .all()
+        )
+        schedule = MonitorRepository().ensure_schedule(session, workspace_id, datetime.now(UTC))
+    override = ""
+    for entry in schedule.services:
+        if isinstance(entry, dict) and str(entry.get("name") or "") == service:
+            override = str(entry.get("repository") or "")
+    by_path = {str(row["external_id"]): row for row in rows}
+    path = pick_repository(service, sorted(by_path), override)
+    if path is None:
+        return None
+    row = by_path[path]
+    base_url = str(row["base_url"]).rstrip("/")
+    ssh_base = str(_settings(row["settings"]).get("ssh_base") or "").rstrip("/")
+    clone_url = (
+        f"{ssh_base}/{path}.git" if ssh_base else str(row["clone_url"] or f"{base_url}/{path}.git")
+    )
+    return RepoTarget(path=path, clone_url=clone_url, web_url=f"{base_url}/{path}")
 
 
 def build_chat(

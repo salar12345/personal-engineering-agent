@@ -1,4 +1,7 @@
-"""Jira Server and Data Center adapter. Requests are read-only and project-scoped.
+"""Jira Server and Data Center adapter. Requests are project-scoped.
+
+Reads are open to the agent's tools. The two writes, creating an issue and listing who can
+be assigned, are called only from an operator's click on an incident; no model tool has them.
 
 This server disables HTTP Basic and accepts POST /rest/auth/1/session. The password
 is used only for that login and is not logged. Tested against jira.mielse.com.
@@ -10,7 +13,7 @@ import re
 
 import httpx
 
-from engineering_agent.core.errors import PolicyError
+from engineering_agent.core.errors import IntegrationError, PolicyError
 from engineering_agent.core.redaction import cap_text, redact_text
 from engineering_agent.domain.jira import JiraIssue
 from engineering_agent.integrations.http import send
@@ -103,6 +106,52 @@ class JiraClient:
         ).json()
         return [self._issue(item) for item in payload.get("issues") or []]
 
+    def assignable_users(self, query: str = "", limit: int = 50) -> list[dict[str, str]]:
+        """People who can be assigned issues in the connected project."""
+        params = {
+            "project": self._project,
+            "username": " ".join(query.split())[:80],
+            "maxResults": str(max(1, min(limit, 200))),
+        }
+        payload = send(
+            self._client,
+            "GET",
+            "/rest/api/2/user/assignable/search",
+            params=params,
+            timeout=self._timeout,
+        ).json()
+        people: list[dict[str, str]] = []
+        for item in payload if isinstance(payload, list) else []:
+            if not isinstance(item, dict) or item.get("active") is False:
+                continue
+            name = str(item.get("name") or item.get("key") or "")
+            if name:
+                people.append(
+                    {"name": name, "display_name": str(item.get("displayName") or name)}
+                )
+        return people
+
+    def create_issue(
+        self, *, summary: str, description: str, assignee: str, issue_type: str = "Task"
+    ) -> JiraIssue:
+        """Create one issue in the connected project, assigned to an existing Jira user."""
+        fields: dict[str, object] = {
+            "project": {"key": self._project},
+            "summary": " ".join(summary.split())[:250] or "Incident follow-up",
+            "description": description[:30_000],
+            "issuetype": {"name": issue_type},
+        }
+        if assignee:
+            fields["assignee"] = {"name": assignee}
+        response = self._client.post(
+            "/rest/api/2/issue", json={"fields": fields}, timeout=self._timeout
+        )
+        if response.status_code >= 400:
+            raise IntegrationError(f"Jira refused the issue: {_jira_errors(response)}")
+        key = str(response.json().get("key") or "")
+        self._require_key(key)
+        return self.get_issue(key)
+
     def _require_key(self, key: str) -> str:
         issue_key = key.strip().upper()
         if not _KEY.match(issue_key) or not issue_key.startswith(f"{self._project}-"):
@@ -127,6 +176,22 @@ class JiraClient:
             url=f"{self._base_url}/browse/{key}",
             comments=_comments(data.get("comment")),
         )
+
+
+def _jira_errors(response: httpx.Response) -> str:
+    """Jira's field errors name the field and the problem; they hold no credentials."""
+    try:
+        payload = response.json()
+    except ValueError:
+        return f"HTTP {response.status_code}"
+    parts: list[str] = []
+    if isinstance(payload, dict):
+        parts.extend(str(item) for item in payload.get("errorMessages") or [])
+        errors = payload.get("errors")
+        if isinstance(errors, dict):
+            parts.extend(f"{field}: {problem}" for field, problem in errors.items())
+    text = "; ".join(parts) or f"HTTP {response.status_code}"
+    return redact_text(cap_text(text, 500))
 
 
 def _limit(limit: int) -> int:

@@ -58,7 +58,9 @@ class ChatSession:
         approver: Approver,
         defer_writes: bool = False,
         final_instruction: str | None = None,
+        rounds: int = TOOL_ROUNDS,
     ) -> None:
+        self._rounds = rounds
         self._llm = llm
         self._model = model
         self._tools = {tool.name: tool for tool in tools}
@@ -111,7 +113,7 @@ class ChatSession:
 
     def _drive(self, pending: list[ToolCall] | None, preface: str) -> ChatTurn:
         calls = pending
-        for _ in range(TOOL_ROUNDS):
+        for _ in range(self._rounds):
             if calls is None:
                 result = self._complete(self.messages, with_tools=True)
                 if not result.tool_calls:

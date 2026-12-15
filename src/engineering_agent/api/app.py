@@ -6,7 +6,7 @@ import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
@@ -18,6 +18,7 @@ from engineering_agent.core.errors import (
     IntegrationAuthError,
     InvalidRequest,
     NotFound,
+    PermissionDenied,
 )
 
 CHAT_PAGE = Path(__file__).with_name("chat.html").read_text(encoding="utf-8")
@@ -47,6 +48,20 @@ class MonitorPort(Protocol):
     def set_task(self, incident_id: str, payload: dict[str, object]) -> dict[str, object]: ...
 
 
+class IncidentActionsPort(Protocol):
+    def actions(self, incident_id: str) -> list[dict[str, Any]]: ...
+
+    def recent_actions(self) -> list[dict[str, Any]]: ...
+
+    def developers(self, query: str = "") -> list[dict[str, str]]: ...
+
+    def hand_off(self, incident_id: str, payload: dict[str, object]) -> dict[str, Any]: ...
+
+    def investigate(self, incident_id: str) -> dict[str, Any]: ...
+
+    def resolve(self, incident_id: str) -> dict[str, Any]: ...
+
+
 class ChatPort(Protocol):
     def send(self, session_id: str | None, message: str, role: str) -> dict[str, object]: ...
 
@@ -63,6 +78,7 @@ class Runtime:
     teams_status: Callable[[], dict[str, object]] | None = None
     teams_watching: Callable[[bool], dict[str, object]] | None = None
     monitor: MonitorPort | None = None
+    incident_actions: IncidentActionsPort | None = None
 
 
 class ChatIn(BaseModel):
@@ -106,6 +122,12 @@ class IncidentTaskIn(BaseModel):
     note: str = ""
 
 
+class HandOffIn(BaseModel):
+    developer: str
+    display_name: str = ""
+    note: str = ""
+
+
 class IncidentStatusIn(BaseModel):
     status: str
 
@@ -135,6 +157,8 @@ def create_app(runtime: Runtime) -> FastAPI:
             return HTTPException(status_code=400, detail=str(exc))
         if isinstance(exc, NotFound):
             return HTTPException(status_code=404, detail=str(exc))
+        if isinstance(exc, PermissionDenied):
+            return HTTPException(status_code=403, detail=str(exc))
         if isinstance(exc, IntegrationAuthError):
             return HTTPException(status_code=401, detail="GitLab rejected that code.")
         return HTTPException(status_code=502, detail=str(exc))
@@ -241,6 +265,61 @@ def create_app(runtime: Runtime) -> FastAPI:
         except EngineeringAgentError as exc:
             raise chat_error(exc) from exc
 
+    def actions_api() -> IncidentActionsPort:
+        if runtime.incident_actions is None:
+            raise HTTPException(status_code=503, detail="incident actions are not ready")
+        return runtime.incident_actions
+
+    @app.get("/v1/monitoring/developers")
+    def monitoring_developers(
+        query: str = "", _: None = Depends(require_token)
+    ) -> list[dict[str, str]]:
+        try:
+            return actions_api().developers(query)
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.get("/v1/monitoring/actions")
+    def recent_incident_actions(_: None = Depends(require_token)) -> list[dict[str, Any]]:
+        try:
+            return [_plain(row) for row in actions_api().recent_actions()]
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.get("/v1/monitoring/incidents/{incident_id}/actions")
+    def incident_actions(
+        incident_id: str, _: None = Depends(require_token)
+    ) -> list[dict[str, Any]]:
+        try:
+            return [_plain(row) for row in actions_api().actions(incident_id)]
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.post("/v1/monitoring/incidents/{incident_id}/handoff")
+    def incident_handoff(
+        incident_id: str, body: HandOffIn, _: None = Depends(require_token)
+    ) -> dict[str, Any]:
+        try:
+            return actions_api().hand_off(incident_id, body.model_dump())
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.post("/v1/monitoring/incidents/{incident_id}/investigate")
+    def incident_investigate(
+        incident_id: str, _: None = Depends(require_token)
+    ) -> dict[str, Any]:
+        try:
+            return _plain(actions_api().investigate(incident_id))
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
+    @app.post("/v1/monitoring/incidents/{incident_id}/resolve")
+    def incident_resolve(incident_id: str, _: None = Depends(require_token)) -> dict[str, Any]:
+        try:
+            return _plain(actions_api().resolve(incident_id))
+        except EngineeringAgentError as exc:
+            raise chat_error(exc) from exc
+
     @app.get("/v1/teams")
     def teams(_: None = Depends(require_token)) -> dict[str, object]:
         if runtime.teams_status is None:
@@ -293,3 +372,15 @@ def create_app(runtime: Runtime) -> FastAPI:
             raise chat_error(exc) from exc
 
     return app
+
+
+def _plain(row: dict[str, Any]) -> dict[str, Any]:
+    plain: dict[str, Any] = {}
+    for key, value in row.items():
+        if value is None or isinstance(value, (str, int, float, bool)):
+            plain[key] = value
+        elif hasattr(value, "isoformat"):
+            plain[key] = value.isoformat()
+        else:
+            plain[key] = str(value)
+    return plain

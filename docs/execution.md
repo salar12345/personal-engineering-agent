@@ -22,7 +22,7 @@ The approval summary for a review comment is the comment body. The runner refuse
 
 ## Local commands
 
-`CommandRunner` accepts an argv list, sets `shell=False`, and scrubs the environment down to `PATH`, `HOME`, locale, and a fixed git identity. Git subcommands are `status`, `diff`, `checkout`, `add`, `commit`, `push`, `clone`, and `fetch`. Force push and a push of `main` or `master` are refused. The current branch is also checked before push. Worktree paths must stay under the workspace worktree root.
+`CommandRunner` accepts an argv list, sets `shell=False`, and scrubs the environment down to `PATH`, `HOME`, locale, and a fixed git identity. Git subcommands are `status`, `diff`, `checkout`, `add`, `commit`, `push`, `clone`, `fetch`, and `rev-parse`. Force push and a push of `main` or `master` are refused. The current branch is also checked before push. Worktree paths must stay under the workspace worktree root.
 
 No admin tool is registered. Nothing in the tool set merges or deploys.
 

@@ -287,6 +287,23 @@ CREATE TABLE incident_events (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
+CREATE TABLE incident_actions (
+  id uuid PRIMARY KEY,
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  incident_id uuid NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+  kind text NOT NULL CHECK (kind IN ('handoff', 'investigate', 'resolve')),
+  status text NOT NULL CHECK (status IN ('running', 'done', 'no_change', 'failed')),
+  summary text NOT NULL DEFAULT '',
+  result text NOT NULL DEFAULT '',
+  link text NOT NULL DEFAULT '',
+  branch text NOT NULL DEFAULT '',
+  commit_sha text NOT NULL DEFAULT '',
+  created_at timestamptz NOT NULL DEFAULT now(),
+  finished_at timestamptz
+);
+
+CREATE INDEX incident_actions_incident ON incident_actions (incident_id, created_at DESC);
+
 CREATE TABLE incident_evidence (
   workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
   incident_id uuid NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
@@ -415,6 +432,7 @@ BEGIN
     'monitoring_findings',
     'incidents',
     'incident_events',
+    'incident_actions',
     'incident_evidence',
     'monitoring_reports',
     'notification_history'
